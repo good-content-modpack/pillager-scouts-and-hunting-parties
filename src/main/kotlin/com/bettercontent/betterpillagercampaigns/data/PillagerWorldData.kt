@@ -50,6 +50,10 @@ class PillagerWorldData private constructor(private var restored: DirectorSnapsh
         engine?.regionFamiliar(playerId, position) ?: (restored.regionalPresence[playerId]?.familiar(position) == true)
 
     fun snapshot(): DirectorSnapshot = engine?.snapshot() ?: copy(restored)
+    fun isPillaging(id: String): Boolean = restored.tracks.values.any { track ->
+        track.invasion?.let { it.invasionId == id && it.pillageUntilTick != null } == true
+    }
+
     fun runtimeRevision(): String = runtimeRevision
 
     internal fun restoreSnapshot(snapshot: DirectorSnapshot, spec: InvasionRuntimeSpec) {

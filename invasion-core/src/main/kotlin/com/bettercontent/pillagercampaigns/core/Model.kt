@@ -141,6 +141,7 @@ data class InvasionState(
     var anchor: BlockPoint? = null,
     val usedAnchors: MutableList<BlockPoint> = mutableListOf(),
     var pendingOutcome: InvasionOutcome? = null,
+    var pillageUntilTick: Long? = null,
     var scheduledArrivalEligibleTick: Long = 0L,
     var warningIssued: Boolean = false,
     var strategicOrigin: BlockPoint? = null,

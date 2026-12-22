@@ -268,6 +268,28 @@ class InvasionDirectorTest {
         assertTrue(track.nextAssaultEligibleTick >= track.eligibleTicks + 250)
     }
 
+    @Test fun `first participant death leaves only survivors for 600 ticks across reload`() {
+        val spec = fixedSpec()
+        val engine = InvasionDirector.create(61, spec)
+        val players = listOf(observation("player"), observation("second", 5))
+        engine.transition(DirectorFrame(0, players, commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
+        acknowledge(engine, engine.transition(DirectorFrame(20, players, strategicRoutes = fixtureRoutes(engine))))
+        val active = track(engine).invasion!!
+        assertEquals(InvasionPhase.ACTIVE, active.phase)
+        assertTrue("second" in active.participantPlayerIds)
+        val death = engine.transition(DirectorFrame(0, players, targetDeaths = listOf(TargetDeathObservation("second"))))
+        assertTrue(death.effects.none { it.invasionId == active.invasionId })
+        assertTrue(engine.transition(DirectorFrame(300, players)).effects.none { it.invasionId == active.invasionId })
+        val resumed = InvasionDirector.restore(engine.snapshot(), spec)
+        val late = resumed.transition(DirectorFrame(299, targetDeaths = listOf(TargetDeathObservation("player"))))
+        assertTrue(late.effects.none { it.invasionId == active.invasionId })
+        val end = resumed.transition(DirectorFrame(1))
+        assertEquals(EffectKind.RETIRE, end.effects.single { it.invasionId == active.invasionId }.kind)
+        acknowledge(resumed, end)
+        assertNull(track(resumed).invasion)
+        assertEquals(-1, track(resumed).outcomeAdjustment)
+    }
+
     @Test fun `assault intent and active clock suspend while target is unavailable then resume`() {
         val engine = InvasionDirector.create(61, fixedSpec())
         engine.transition(DirectorFrame(0, commands = listOf(

@@ -116,6 +116,11 @@ class InvasionDirector private constructor(
     private fun advanceExisting(players: Map<String, PlayerObservation>, elapsed: Long, events: MutableList<DirectorEvent>) {
         primaryTracks().forEach { track ->
             val invasion = track.invasion ?: return@forEach
+            if (invasion.phase == InvasionPhase.RETIRING) return@forEach
+            invasion.pillageUntilTick?.let { deadline ->
+                if (state.tick >= deadline) requestRetire(track, InvasionOutcome.TARGET_DIED, events)
+                return@forEach
+            }
             val target = chooseTarget(invasion, players, requireFamiliar = invasion.phase != InvasionPhase.ACTIVE)
             // Unfamiliar ground pauses virtual interception, not already-spawned pursuit.
             if (target == null && invasion.participantPlayerIds.any { id ->
@@ -228,7 +233,8 @@ class InvasionDirector private constructor(
         )
         if (capacity == 0) return
         val ready = primaryTracks().mapNotNull(PlayerPressureTrack::invasion).filter { invasion ->
-            invasion.phase in setOf(InvasionPhase.READY_TO_MATERIALIZE, InvasionPhase.ACTIVE) &&
+            invasion.pillageUntilTick == null &&
+                invasion.phase in setOf(InvasionPhase.READY_TO_MATERIALIZE, InvasionPhase.ACTIVE) &&
                 chooseTarget(invasion, players)?.let { it.surfaceEligible && it.regionFamiliar } == true &&
                 invasion.anchor != null && state.tick >= invasion.nextPacketTick &&
                 state.pendingEffects.values.none { it.invasionId == invasion.invasionId && it.kind == EffectKind.MATERIALIZE } &&
@@ -336,13 +342,21 @@ class InvasionDirector private constructor(
             invasion.lastCombatTick = state.tick
             if (invasion.defeatedMemberIds.size == invasion.members.size) {
                 primaryTracks().firstOrNull { it.invasion?.invasionId == invasion.invasionId }?.let {
-                    resolve(it, InvasionOutcome.CLEARED, events)
+                    resolve(it, if (invasion.pillageUntilTick != null) InvasionOutcome.TARGET_DIED else InvasionOutcome.CLEARED, events)
                 }
             }
         }
         frame.targetDeaths.map(TargetDeathObservation::playerId).toSet().forEach { playerId ->
             primaryTracks().firstOrNull { playerId in (it.invasion?.participantPlayerIds ?: emptyList()) }?.let {
-                requestRetire(it, InvasionOutcome.TARGET_DIED, events)
+                val invasion = it.invasion!!
+                if (invasion.phase == InvasionPhase.RETIRING || invasion.pillageUntilTick != null) return@let
+                if (invasion.kind == EncounterKind.ASSAULT &&
+                    invasion.waves.sumOf { wave -> wave.materializedMembers } > invasion.defeatedMemberIds.size) {
+                    // Only existing attackers remain. Cancel unacknowledged packets and any further approach.
+                    state.pendingEffects.entries.removeIf { entry -> entry.value.invasionId == invasion.invasionId }
+                    invasion.phase = InvasionPhase.ACTIVE
+                    invasion.pillageUntilTick = state.tick + 600L
+                } else requestRetire(it, InvasionOutcome.TARGET_DIED, events)
             }
         }
 

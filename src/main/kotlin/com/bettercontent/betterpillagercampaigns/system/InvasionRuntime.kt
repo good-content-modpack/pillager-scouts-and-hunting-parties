@@ -24,6 +24,10 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.Mob
 import net.minecraft.world.entity.MobSpawnType
 import net.minecraft.world.entity.SpawnGroupData
+import net.minecraft.world.entity.ambient.AmbientCreature
+import net.minecraft.world.entity.animal.Animal
+import net.minecraft.world.entity.animal.WaterAnimal
+import net.minecraft.world.entity.npc.WanderingTrader
 import net.minecraft.world.entity.monster.PatrollingMonster
 import net.minecraft.world.entity.monster.Pillager
 import net.minecraft.world.item.ItemStack
@@ -189,6 +193,10 @@ object InvasionRuntime {
             return rejected(level, effect, "loaded_boundary_rollback")
         }
         synchronized(spawnTicks) { repeat(spawned.size) { spawnTicks.addLast(server.overworld().gameTime) } }
+        CampaignTraceBridge.record(effect.invasionId, anchorPos) {
+            (warningPlayerIds(effect).mapNotNull { player(server, it) } + target)
+                .distinctBy { it.uuid }.filter { it.serverLevel() === level }
+        }
         val log = com.bettercontent.betterpillagercampaigns.PlaytestDiagnostics.LOG
         if (log.enabled("materialization")) com.bettercontent.betterpillagercampaigns.diagnostics.FeatureTelemetry.packet(
             log, effect.invasionId, effect.waveIndex, spawned.size, effect.effectId)
@@ -233,10 +241,36 @@ object InvasionRuntime {
         spawnTicks.size
     }
 
+    private fun assaultPrey(mob: Mob, level: ServerLevel): LivingEntity? {
+        fun eligible(other: LivingEntity): Boolean =
+            (other is Animal || other is WaterAnimal || other is AmbientCreature || other is WanderingTrader) &&
+                other.isAlive && other.level() === level && mob.canAttack(other) && !mob.isAlliedTo(other) &&
+                mob.distanceToSqr(other) <= 32.0 * 32.0
+
+        // Stagger local searches across the party; keep a victim through brief breaks in sight.
+        val current = mob.target?.takeIf(::eligible)
+        if ((level.gameTime + mob.id) % 20L != 0L) return current
+        if (current != null && mob.sensing.hasLineOfSight(current)) return current
+        return level.getEntitiesOfClass(LivingEntity::class.java, mob.boundingBox.inflate(32.0), ::eligible)
+            .sortedBy { mob.distanceToSqr(it) }.firstOrNull { mob.sensing.hasLineOfSight(it) }
+    }
+
     fun maintainTarget(mob: Mob) {
         val tag = mob.persistentData
         if (!tag.hasUUID(TARGET_TAG)) return
         val level = mob.level() as? ServerLevel ?: return
+        if (tag.getString(KIND_TAG) == "assault") {
+            val prey = assaultPrey(mob, level)
+            if (prey != null) {
+                if (mob.target !== prey) mob.target = prey
+                return
+            }
+            if (PillagerWorldData.get(level.server).isPillaging(tag.getString(INVASION_TAG))) {
+                mob.target = null
+                mob.navigation.stop()
+                return
+            }
+        }
         val target = level.server.playerList.getPlayer(tag.getUUID(TARGET_TAG))
         val availability = when {
             target == null -> CampaignTargetAvailability.ABSENT

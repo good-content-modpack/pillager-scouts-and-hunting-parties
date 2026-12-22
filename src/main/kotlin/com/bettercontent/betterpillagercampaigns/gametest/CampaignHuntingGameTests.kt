@@ -36,6 +36,54 @@ import net.minecraftforge.eventbus.api.EventPriority
 @GameTestHolder(PillagerCampaignsMod.MOD_ID)
 @PrefixGameTestTemplate(false)
 object CampaignHuntingGameTests {
+    @JvmStatic
+    @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena", batch = "campaign_pillage", timeoutTicks = 240)
+    fun assaultHuntsAnimalsAndTradersWithoutPlayer(helper: GameTestHelper) {
+        val level = helper.level
+        val base = helper.absolutePos(BlockPos(10, 2, 10))
+        for (x in -4..4) for (z in -4..4) {
+            level.setBlockAndUpdate(base.offset(x, -1, z), Blocks.STONE.defaultBlockState())
+            for (y in 0..2) level.setBlockAndUpdate(base.offset(x, y, z), Blocks.AIR.defaultBlockState())
+        }
+        val attacker = net.minecraft.world.entity.EntityType.VINDICATOR.create(level)!!
+        attacker.moveTo(base.x + 0.5, base.y.toDouble(), base.z + 0.5)
+        attacker.finalizeSpawn(level, level.getCurrentDifficultyAt(base), MobSpawnType.EVENT, null, null)
+        helper.assertTrue(level.addFreshEntity(attacker), "Attacker must enter the arena")
+        val owner = UUID.randomUUID()
+        attacker.persistentData.putUUID(InvasionRuntime.TARGET_TAG, owner)
+        attacker.persistentData.putString(InvasionRuntime.INVASION_TAG, "pillage-fixture")
+        attacker.persistentData.putString(InvasionRuntime.KIND_TAG, "scout")
+        InvasionRuntime.installCombatGoal(attacker)
+        val victims = listOf(net.minecraft.world.entity.EntityType.COW.create(level)!!,
+            net.minecraft.world.entity.EntityType.WOLF.create(level)!!.apply { isTame = true; ownerUUID = owner },
+            net.minecraft.world.entity.EntityType.WANDERING_TRADER.create(level)!!)
+        var index = 0
+        fun placeVictim() {
+            val victim = victims[index]
+            victim.isNoAi = true
+            victim.moveTo(base.x + 2.5, base.y.toDouble(), base.z + 0.5)
+            helper.assertTrue(level.addFreshEntity(victim), "Victim must enter the arena")
+        }
+        placeVictim()
+        helper.onEachTick {
+            if (helper.tick < 25) {
+                InvasionRuntime.maintainTarget(attacker)
+                helper.assertTrue(attacker.target == null, "A scout must ignore the cow")
+            } else {
+                attacker.persistentData.putString(InvasionRuntime.KIND_TAG, "assault")
+                val victim = victims[index]
+                if (victim.health < victim.maxHealth) {
+                    helper.assertTrue(victim.lastHurtByMob === attacker, "Assault must hit ${victim.type}")
+                    victim.discard()
+                    if (++index == victims.size) {
+                        attacker.discard()
+                        helper.succeed()
+                    } else placeVictim()
+                }
+            }
+        }
+    }
+
     private data class Case(val id: String, val crossbow: Boolean = false, val sealed: Boolean = false,
         val moving: Boolean = false, val stationary: Boolean = false)
 

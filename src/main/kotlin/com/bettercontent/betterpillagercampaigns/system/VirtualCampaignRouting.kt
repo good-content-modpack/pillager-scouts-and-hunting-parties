@@ -34,6 +34,18 @@ internal object VirtualCampaignRouting {
     fun discard(id: String) { jobs.remove(id); proofs.remove(id) }
     fun targetId(id: String): String? = proofs[id]?.request?.pursuedId
 
+    /** Only the virtual leg is evidence of the approach. The suffix is not mob movement. */
+    fun approachTo(id: String, anchor: BlockPos): List<BlockPos> {
+        val proof = proofs[id] ?: return emptyList()
+        return approachPrefix(proof.path, anchor)
+    }
+
+    internal fun approachPrefix(path: List<Point>, anchor: BlockPos): List<BlockPos> {
+        val end = path.indexOfFirst { it.blockPos() == anchor }
+        if (end < 1) return emptyList()
+        return path.subList(0, end + 1).map { it.blockPos() }
+    }
+
     fun onResidencyChange(pos: ChunkPos) {
         jobs.values.forEach { it.view.invalidate(pos) }
         proofs.values.forEach { it.view.invalidate(pos) }
