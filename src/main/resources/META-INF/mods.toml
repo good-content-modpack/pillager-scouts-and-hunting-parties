@@ -7,7 +7,7 @@ issueTrackerURL="${modIssueTrackerUrl}"
 modId="${modId}"
 version="${modVersion}"
 displayName="${modName}"
-displayURL="https://github.com/better-content/better-pillager-campaigns"
+displayURL="https://github.com/better-content/pillager-scouts-and-hunting-parties"
 authors="${modAuthors}"
 description='''
 ${modDescription}
