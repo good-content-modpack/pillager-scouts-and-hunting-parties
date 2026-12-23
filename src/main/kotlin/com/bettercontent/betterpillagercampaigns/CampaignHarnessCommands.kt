@@ -46,6 +46,10 @@ object CampaignHarnessCommands {
             source.sendFailure(Component.literal("Harness target must be a living Survival player at an established Overworld surface"))
             return 0
         }
+        if (CampaignDebug.forPlayer(player.uuid.toString()) != null) {
+            source.sendFailure(Component.literal("Stop the debug run before using the campaign harness"))
+            return 0
+        }
         if (invasionFor(player) != null) {
             source.sendFailure(Component.literal("Player already belongs to an active campaign; reset it first"))
             return 0

@@ -15,6 +15,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
+import net.minecraft.commands.arguments.EntityArgument
 import net.minecraft.core.BlockPos
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
@@ -33,6 +34,8 @@ import net.minecraftforge.event.entity.living.LivingHurtEvent
 import net.minecraftforge.event.level.ChunkEvent
 import net.minecraftforge.event.server.ServerStartedEvent
 import net.minecraftforge.event.server.ServerStoppedEvent
+import net.minecraftforge.event.server.ServerStoppingEvent
+import net.minecraftforge.event.entity.player.PlayerEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -55,7 +58,23 @@ object PillagerCampaignsEvents {
     }
 
     @SubscribeEvent
+    fun onLogout(event: PlayerEvent.PlayerLoggedOutEvent) {
+        val player = event.entity as? ServerPlayer ?: return
+        CampaignDebug.stop(player.server, player.uuid.toString())
+    }
+
+    @SubscribeEvent
+    fun onDimensionChange(event: PlayerEvent.PlayerChangedDimensionEvent) {
+        val player = event.entity as? ServerPlayer ?: return
+        CampaignDebug.stop(player.server, player.uuid.toString())
+    }
+
+    @SubscribeEvent
+    fun onServerStopping(event: ServerStoppingEvent) { CampaignDebug.stopAll(event.server) }
+
+    @SubscribeEvent
     fun onServerStopped(event: ServerStoppedEvent) {
+        CampaignDebug.clear()
         VirtualCampaignRouting.clear()
     }
 
@@ -63,13 +82,19 @@ object PillagerCampaignsEvents {
     fun onServerTick(event: TickEvent.ServerTickEvent) {
         if (event.phase != TickEvent.Phase.END) return
         val server = event.server
-        if (!PillagerCampaignsConfig.enabled.get()) return
+        if (!PillagerCampaignsConfig.enabled.get()) {
+            CampaignDebug.stopAll(server)
+            return
+        }
         VirtualCampaignRouting.tick()
         // Sample the actual online state every tick, never the elapsed campaign/world clock.
         server.playerList.players.forEach(::recordOnlinePresence)
         val now = server.overworld().gameTime
         val interval = PillagerCampaignsConfig.intervalTicks.get().toLong()
-        if (now % interval != 0L) return
+        if (now % interval != 0L) {
+            CampaignDebug.tick(server)
+            return
+        }
         val observedPlayers = server.playerList.players.map(::observePlayer)
         val players = if (CampaignHarnessCommands.enabled()) {
             val snapshot = PillagerWorldData.get(server).snapshot()
@@ -81,6 +106,7 @@ object PillagerCampaignsEvents {
             observedPlayers
         }
         advance(server, interval, playersOverride = players)
+        CampaignDebug.tick(server)
     }
 
     internal fun advance(
@@ -93,19 +119,40 @@ object PillagerCampaignsEvents {
         val data = PillagerWorldData.get(server)
         val spec = InvasionRoster.runtimeSpec()
         val snapshot = data.snapshot()
-        val now = server.overworld().gameTime
-        val liveInvasions = snapshot.tracks.values.mapNotNull { it.invasion?.invasionId }.toSet()
+        val liveInvasions = snapshot.tracks.values.mapNotNull { it.invasion?.invasionId }.toSet() + CampaignDebug.runs().map { it.id }
         nextStrategicRouteAttempt.keys.retainAll(liveInvasions)
         VirtualCampaignRouting.retain(liveInvasions)
-        val players = playersOverride ?: server.playerList.players.map(::observePlayer)
+        val players = (playersOverride ?: server.playerList.players.map(::observePlayer))
+            .filter { CampaignDebug.forPlayer(it.playerId) == null }
+        val frame = DirectorFrame(
+            elapsedTicks = elapsedTicks,
+            players = players,
+            strategicRoutes = routes(server, players, snapshot.tracks.values, spec.rules),
+            memberDefeats = defeatedMembers.toList().also { defeatedMembers.clear() }
+                .map { (invasion, member) -> MemberDefeatObservation(invasion, member) } + injectedDefeats,
+            combat = combatInvasions.toList().also { combatInvasions.clear() }.map(::CombatObservation),
+            targetDeaths = deadTargets.toList().also { deadTargets.clear() }.map(::TargetDeathObservation),
+            commands = commands,
+            liveCampaignMobs = CampaignDebug.population(server, snapshot.tracks.values),
+            secondSpawnCount = InvasionRuntime.spawnsLastSecond(server.overworld().gameTime),
+        )
+        val transition = data.transition(frame, spec)
+        val results = InvasionRuntime.execute(server, transition.effects)
+        if (results.isNotEmpty()) data.transition(DirectorFrame(0L, effectResults = results), spec)
+        return transition
+    }
+
+    internal fun routes(server: MinecraftServer, players: List<PlayerObservation>, tracks: Collection<PlayerPressureTrack>,
+                        rules: InvasionRules): List<StrategicRouteObservation> {
+        val now = server.overworld().gameTime
         val playersById = players.associateBy(PlayerObservation::playerId)
-        val routes = snapshot.tracks.values.mapNotNull { track ->
+        return tracks.mapNotNull { track ->
             val invasion = track.invasion?.takeIf { it.phase == InvasionPhase.APPROACHING } ?: return@mapNotNull null
             if (players.none { it.playerId in invasion.participantPlayerIds && it.regionFamiliar && it.physicallyAvailable && it.eligible })
                 return@mapNotNull null
             val target = invasion.routeTarget ?: return@mapNotNull null
             val localSearchTick = if (invasion.kind == EncounterKind.ASSAULT)
-                (invasion.scheduledArrivalEligibleTick - spec.rules.assaultWarningSurfaceTicks).coerceAtLeast(0L)
+                (invasion.scheduledArrivalEligibleTick - rules.assaultWarningSurfaceTicks).coerceAtLeast(0L)
             else invasion.scheduledArrivalEligibleTick
             if (invasion.strategicJourneyTotalMilliBlocks <= 0L ||
                 invasion.strategicTravelMilliBlocks < invasion.strategicJourneyTotalMilliBlocks ||
@@ -122,34 +169,18 @@ object PillagerCampaignsEvents {
                     "virtual_search_budget", "virtual_witness_budget", "virtual_route_deadline" -> 4L
                     else -> 1L
                 }
-                nextStrategicRouteAttempt[invasion.invasionId] = now + spec.rules.localApproachRetryTicks * cooldown
+                nextStrategicRouteAttempt[invasion.invasionId] = now + rules.localApproachRetryTicks * cooldown
                 return@mapNotNull observation
             }
             if (VirtualCampaignRouting.busy(request) || !VirtualCampaignRouting.hasCapacity() ||
                 now < nextStrategicRouteAttempt.getOrDefault(invasion.invasionId, Long.MIN_VALUE)) return@mapNotNull null
-            val band = VirtualCampaignRouting.Band(spec.rules.approachMinimumBlocks, spec.rules.approachMaximumBlocks)
+            val band = VirtualCampaignRouting.Band(rules.approachMinimumBlocks, rules.approachMaximumBlocks)
             val wave = invasion.waves[invasion.currentWave]
             val packetSize = minOf(wave.members.size - wave.queuedMembers, 6 * invasion.participantPlayerIds.size,
-                spec.rules.maximumSpawnsPerTick, spec.rules.maximumSpawnsPerSecond).coerceAtLeast(1)
+                rules.maximumSpawnsPerTick, rules.maximumSpawnsPerSecond).coerceAtLeast(1)
             VirtualCampaignRouting.enqueue(server.overworld(), request, goal, band, invasion.usedAnchors, packetSize)
             null
         }
-        val frame = DirectorFrame(
-            elapsedTicks = elapsedTicks,
-            players = players,
-            strategicRoutes = routes,
-            memberDefeats = defeatedMembers.toList().also { defeatedMembers.clear() }
-                .map { (invasion, member) -> MemberDefeatObservation(invasion, member) } + injectedDefeats,
-            combat = combatInvasions.toList().also { combatInvasions.clear() }.map(::CombatObservation),
-            targetDeaths = deadTargets.toList().also { deadTargets.clear() }.map(::TargetDeathObservation),
-            commands = commands,
-            liveCampaignMobs = InvasionRuntime.liveCampaignPopulation(server),
-            secondSpawnCount = InvasionRuntime.spawnsLastSecond(server.overworld().gameTime),
-        )
-        val transition = data.transition(frame, spec)
-        val results = InvasionRuntime.execute(server, transition.effects)
-        if (results.isNotEmpty()) data.transition(DirectorFrame(0L, effectResults = results), spec)
-        return transition
     }
 
     @SubscribeEvent
@@ -180,8 +211,10 @@ object PillagerCampaignsEvents {
 
     internal fun recordOnlinePresence(player: ServerPlayer) {
         if (!player.isAlive || player.gameMode.gameModeForPlayer != GameType.SURVIVAL) return
-        PillagerWorldData.get(player.serverLevel().server).recordPresence(player.uuid.toString(), BlockPoint(
-            player.serverLevel().dimension().location().toString(), player.blockX, player.blockY, player.blockZ))
+        val position = BlockPoint(player.serverLevel().dimension().location().toString(), player.blockX, player.blockY, player.blockZ)
+        val id = player.uuid.toString()
+        PillagerWorldData.get(player.serverLevel().server).recordPresence(id, position)
+        CampaignDebug.forPlayer(id)?.recordPresence(position)
     }
 
     internal fun regionFamiliar(player: ServerPlayer): Boolean = PillagerWorldData.get(player.serverLevel().server)
@@ -192,17 +225,26 @@ object PillagerCampaignsEvents {
     fun onLivingDeath(event: LivingDeathEvent) {
         val invasion = InvasionRuntime.invasionId(event.entity)
         val member = InvasionRuntime.memberId(event.entity)
-        if (invasion != null && member != null) defeatedMembers += invasion to member
-        if (event.entity is ServerPlayer) deadTargets += event.entity.uuid.toString()
+        if (invasion != null && member != null) {
+            if (invasion.startsWith("debug:")) CampaignDebug.defeated(invasion, member) else defeatedMembers += invasion to member
+        }
+        (event.entity as? ServerPlayer)?.let { player ->
+            val id = player.uuid.toString()
+            if (CampaignDebug.forPlayer(id) != null) CampaignDebug.died(player) else deadTargets += id
+        }
     }
 
     @SubscribeEvent
     fun onLivingHurt(event: LivingHurtEvent) {
         (event.source.entity as? Mob)?.takeIf { it.target === event.entity }?.let(CampaignHuntGoal::recordAttack)
-        InvasionRuntime.invasionId(event.entity)?.let(combatInvasions::add)
-        InvasionRuntime.invasionId(event.source.entity)?.let(combatInvasions::add)
+        InvasionRuntime.invasionId(event.entity)?.let(::recordCombat)
+        InvasionRuntime.invasionId(event.source.entity)?.let(::recordCombat)
         (event.entity as? Mob)?.takeIf { InvasionRuntime.invasionId(it) != null }
             ?.let { InvasionRuntime.recordScoutHit(it, event.source.entity) }
+    }
+
+    private fun recordCombat(id: String) {
+        if (id.startsWith("debug:")) CampaignDebug.combat(id) else combatInvasions.add(id)
     }
 
     @SubscribeEvent
@@ -217,7 +259,8 @@ object PillagerCampaignsEvents {
         val mob = event.entity as? Mob ?: return
         val invasionId = InvasionRuntime.invasionId(mob) ?: return
         val server = event.level.server ?: return
-        val active = PillagerWorldData.get(server).snapshot().tracks.values.any { it.invasion?.invasionId == invasionId }
+        val active = if (invasionId.startsWith("debug:")) CampaignDebug.invasion(invasionId) != null
+            else PillagerWorldData.get(server).snapshot().tracks.values.any { it.invasion?.invasionId == invasionId }
         if (!active) {
             // Join fires before the entity receives its world-removal callback. Discard alone
             // would still let Forge register and track an already-removed, unticking ghost.
@@ -228,11 +271,12 @@ object PillagerCampaignsEvents {
 
     @SubscribeEvent
     fun onRegisterCommands(event: RegisterCommandsEvent) {
-        val root = Commands.literal("better_pillager_campaigns")
-            .then(Commands.literal("status")
-                .executes { status(it.source, null) }
-                .then(Commands.argument("player", StringArgumentType.word()).executes { status(it.source, StringArgumentType.getString(it, "player")) }))
-            .then(Commands.literal("force").requires { it.hasPermission(2) }
+        val root = Commands.literal("better_pillager_campaigns").requires { it.hasPermission(2) }
+            .executes { help(it.source) }
+            .then(Commands.literal("help").executes { help(it.source) })
+            .then(Commands.literal("list").executes { list(it.source) })
+            .then(Commands.literal("gauntlet").executes { control(it.source, it.source.playerOrException, "gauntlet") })
+            .then(Commands.literal("force")
                 .executes { force(it.source, null, EncounterKind.ASSAULT) }
                 .then(Commands.literal("scout")
                     .executes { force(it.source, null, EncounterKind.SCOUT) }
@@ -242,33 +286,80 @@ object PillagerCampaignsEvents {
                     .executes { force(it.source, null, EncounterKind.ASSAULT) }
                     .then(Commands.argument("player", StringArgumentType.word())
                         .executes { force(it.source, StringArgumentType.getString(it, "player"), EncounterKind.ASSAULT) })))
-            .then(Commands.literal("inspect").requires { it.hasPermission(2) }
-                .executes { inspect(it.source, null) }
-                .then(Commands.argument("player", StringArgumentType.word())
-                    .executes { inspect(it.source, StringArgumentType.getString(it, "player")) }))
-            .then(Commands.literal("reset").requires { it.hasPermission(2) }
+            .then(Commands.literal("reset")
                 .executes { reset(it.source, null) }
                 .then(Commands.argument("player", StringArgumentType.word()).executes { reset(it.source, StringArgumentType.getString(it, "player")) }))
-            .then(Commands.literal("export_runtime_spec").requires { it.hasPermission(2) }.executes { exportSpec(it.source) })
+            .then(Commands.literal("export_runtime_spec").executes { exportSpec(it.source) })
+        for (action in listOf("status", "inspect", "start", "pause", "resume", "advance", "stop")) {
+            root.then(Commands.literal(action).executes { control(it.source, it.source.playerOrException, action) }
+                .then(Commands.argument("player", EntityArgument.player())
+                    .executes { control(it.source, EntityArgument.getPlayer(it, "player"), action) }))
+        }
         if (CampaignHarnessCommands.enabled()) root.then(CampaignHarnessCommands.register())
         event.dispatcher.register(root)
     }
 
-    private fun status(source: CommandSourceStack, name: String?): Int {
-        val player = target(source, name)
-        if (player == null) {
-            source.sendFailure(Component.literal("Player is not online")); return 0
+    private fun help(source: CommandSourceStack): Int {
+        source.sendSuccess({ Component.literal("/better_pillager_campaigns list | status [player] | inspect [player]\n" +
+            "start [player]: one routed debug assault. gauntlet: self, ~2 minute escalation.\n" +
+            "pause | resume | advance | stop [player]: debug timers only. Live mobs still attack.\n" +
+            "Use a disposable world: players, pets and traders can die.\n" +
+            "Live controls: force scout|assault [player], reset [player] (omission resets ALL), export_runtime_spec") }, false)
+        return Command.SINGLE_SUCCESS
+    }
+
+    private fun control(source: CommandSourceStack, player: ServerPlayer, action: String): Int {
+        if (action == "status") return status(source, player)
+        if (action == "inspect") return inspect(source, player)
+        val failure = CampaignDebug.control(player, action)
+        if (failure != null) { source.sendFailure(Component.literal(failure)); return 0 }
+        source.sendSuccess({ Component.literal("Campaign debug $action: ${player.scoreboardName}") }, true)
+        return Command.SINGLE_SUCCESS
+    }
+
+    private fun list(source: CommandSourceStack): Int {
+        val online = source.server.playerList.players.associate { it.uuid.toString() to it.scoreboardName }
+        val lines = PillagerWorldData.get(source.server).snapshot().tracks.values.mapNotNull { it.invasion }.map {
+            "encounter=${it.invasionId} phase=${it.phase} participants=${it.participantPlayerIds.map { id -> online[id] ?: id }}"
+        } + CampaignDebug.runs().map {
+            "debug=${it.mode} id=${it.id} player=${online[it.playerId] ?: it.playerId} phase=${it.track.invasion?.phase ?: "scheduled"}"
         }
-        val track = PillagerWorldData.get(source.server).snapshot().tracks[player.uuid.toString()]
+        source.sendSuccess({ Component.literal("Campaigns: ${lines.size} encounters/runs") }, false)
+        lines.forEach { line -> source.sendSuccess({ Component.literal(line) }, false) }
+        return Command.SINGLE_SUCCESS
+    }
+
+    private fun eligibility(player: ServerPlayer, run: CampaignDebugRun?): String {
+        val observed = observePlayer(player)
+        val effective = run?.observe(observed) ?: observed
+        val blocker = when {
+            !PillagerCampaignsConfig.enabled.get() -> "disabled"
+            run?.paused == true -> "paused"
+            !effective.physicallyAvailable -> "dead"
+            !effective.eligible -> "requires_survival_overworld"
+            !effective.surfaceEligible -> "below_surface"
+            !effective.regionFamiliar -> "regional_presence"
+            else -> "none"
+        }
+        return "debug=${run?.mode ?: "none"} blocker=$blocker familiar=${observed.regionFamiliar} effective_familiar=${effective.regionFamiliar}"
+    }
+
+    private fun status(source: CommandSourceStack, player: ServerPlayer): Int {
+        val id = player.uuid.toString()
+        val snapshot = PillagerWorldData.get(source.server).snapshot()
+        val run = CampaignDebug.forPlayer(id)
+        val track = run?.track ?: snapshot.tracks[id]
         val message = if (track == null) "pressure=uninitialized" else buildString {
-            append("eligible_ticks=${track.eligibleTicks} next_scout=${track.nextScoutEligibleTick} next_assault=${track.nextAssaultEligibleTick} outcome_adjustment=${track.outcomeAdjustment}")
-            track.invasion?.let {
+            val scout = if (run == null) track.nextScoutEligibleTick.toString() else "disabled"
+            append("eligible_ticks=${track.eligibleTicks} next_scout=$scout next_assault=${track.nextAssaultEligibleTick} outcome_adjustment=${track.outcomeAdjustment}")
+            (run?.track?.invasion ?: snapshot.invasionFor(id))?.let {
                 val journeyPercent = if (it.strategicJourneyTotalMilliBlocks <= 0L) 0L else
                     (it.strategicTravelMilliBlocks * 100L / it.strategicJourneyTotalMilliBlocks).coerceIn(0L, 100L)
+                append(" warned=${it.warningIssued} arrival_tick=${it.scheduledArrivalEligibleTick} owner=${it.targetPlayerId}")
                 append(" encounter=${it.invasionId} kind=${it.kind.name.lowercase()} phase=${it.phase.name.lowercase()} wave=${it.currentWave + 1}/${it.waves.size} intensity=${it.intensity} members=${it.members.size} virtual_progress=${journeyPercent}% local_approach_ticks=${it.localApproachTicks} route_failure=${it.lastRouteFailure} origin=${it.strategicOrigin} position=${it.strategicPosition} frontier=${it.strategicFrontier.name.lowercase()} route_checked_tick=${it.routeCheckedAtTick}")
             }
         }
-        source.sendSuccess({ Component.literal(message) }, false)
+        source.sendSuccess({ Component.literal("$message ${eligibility(player, run)}") }, false)
         return Command.SINGLE_SUCCESS
     }
 
@@ -284,7 +375,7 @@ object PillagerCampaignsEvents {
         val spec = InvasionRoster.runtimeSpec()
         val before = data.snapshot()
         val existing = before.tracks[player.uuid.toString()]
-        if (existing?.invasion != null || existing?.joinedInvasionId != null) {
+        if (existing?.invasion != null || existing?.joinedInvasionId != null || CampaignDebug.forPlayer(player.uuid.toString()) != null) {
             source.sendFailure(Component.literal("Cannot force a campaign: ${player.scoreboardName} already belongs to an active encounter"))
             return 0
         }
@@ -302,13 +393,13 @@ object PillagerCampaignsEvents {
         return Command.SINGLE_SUCCESS
     }
 
-    private fun inspect(source: CommandSourceStack, name: String?): Int {
-        val player = target(source, name)
-        if (player == null) { source.sendFailure(Component.literal("Player is not online")); return 0 }
-        val track = PillagerWorldData.get(source.server).snapshot().tracks[player.uuid.toString()]
-        val invasion = track?.invasion
+    private fun inspect(source: CommandSourceStack, player: ServerPlayer): Int {
+        val id = player.uuid.toString()
+        val snapshot = PillagerWorldData.get(source.server).snapshot()
+        val run = CampaignDebug.forPlayer(id)
+        val invasion = run?.track?.invasion ?: snapshot.invasionFor(id)
         if (invasion == null) {
-            source.sendSuccess({ Component.literal("campaign_inspect player=${player.scoreboardName} encounter=none") }, false)
+            source.sendSuccess({ Component.literal("campaign_inspect player=${player.scoreboardName} encounter=none ${eligibility(player, run)}") }, false)
             return Command.SINGLE_SUCCESS
         }
         val live = InvasionRuntime.liveMembers(source.server, invasion.invasionId)
@@ -320,7 +411,10 @@ object PillagerCampaignsEvents {
         val provenanced = live.count { it.persistentData.getString(InvasionRuntime.INVASION_TAG) == invasion.invasionId &&
             it.persistentData.getString(InvasionRuntime.MEMBER_TAG).isNotBlank() }
         source.sendSuccess({ Component.literal(
-            "campaign_inspect player=${player.scoreboardName} encounter=${invasion.invasionId} kind=${invasion.kind.name.lowercase()} phase=${invasion.phase.name.lowercase()} wave=${invasion.currentWave + 1}/${invasion.waves.size} planned=${invasion.waves[invasion.currentWave].members.size} queued=${invasion.waves[invasion.currentWave].queuedMembers} materialized=${invasion.waves[invasion.currentWave].materializedMembers} live=${live.size} targeted=$targeted provenanced=$provenanced virtual_travel=${invasion.strategicTravelMilliBlocks}/${invasion.strategicJourneyTotalMilliBlocks} local_approach_ticks=${invasion.localApproachTicks} route_failure=${invasion.lastRouteFailure} frontier=${invasion.strategicFrontier.name.lowercase()} origin=${invasion.strategicOrigin} anchor=${invasion.anchor} validated_anchor=${invasion.validatedAnchor} path_proof_pending=${invasion.anchor != invasion.validatedAnchor} roster=[$roster]") }, false)
+            "campaign_inspect player=${player.scoreboardName} encounter=${invasion.invasionId} kind=${invasion.kind.name.lowercase()} phase=${invasion.phase.name.lowercase()} wave=${invasion.currentWave + 1}/${invasion.waves.size} planned=${invasion.waves[invasion.currentWave].members.size} queued=${invasion.waves[invasion.currentWave].queuedMembers} materialized=${invasion.waves[invasion.currentWave].materializedMembers} live=${live.size} targeted=$targeted provenanced=$provenanced virtual_travel=${invasion.strategicTravelMilliBlocks}/${invasion.strategicJourneyTotalMilliBlocks} local_approach_ticks=${invasion.localApproachTicks} route_failure=${invasion.lastRouteFailure} frontier=${invasion.strategicFrontier.name.lowercase()} origin=${invasion.strategicOrigin} anchor=${invasion.anchor} validated_anchor=${invasion.validatedAnchor} path_proof_pending=${invasion.anchor != invasion.validatedAnchor} roster=[$roster]" +
+                " owner=${invasion.targetPlayerId} participants=${invasion.participantPlayerIds} warned=${invasion.warningIssued}" +
+                " tick=${run?.tick ?: snapshot.tick} wave_started=${invasion.waves[invasion.currentWave].startedTick}" +
+                " next_packet=${invasion.nextPacketTick} ${eligibility(player, run)}") }, false)
         return Command.SINGLE_SUCCESS
     }
 

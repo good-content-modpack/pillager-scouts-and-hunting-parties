@@ -15,6 +15,7 @@ class InvasionDirector private constructor(
     private val state: DirectorSnapshot,
     private val spec: InvasionRuntimeSpec,
     private val selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint,
+    private val debugId: String? = null,
 ) {
     fun transition(frame: DirectorFrame): DirectorTransition {
         require(frame.elapsedTicks >= 0L)
@@ -32,7 +33,7 @@ class InvasionDirector private constructor(
         }
         applyCombat(frame, events)
         advanceExisting(players, frame.elapsedTicks, events)
-        beginDueEncounters(players, events)
+        if (debugId == null || state.tracks.values.none { it.encounterSequence > 0 }) beginDueEncounters(players, events)
         issuePackets(players, frame, events)
         return DirectorTransition(events, state.pendingEffects.values.map(::copyEffect))
     }
@@ -84,7 +85,7 @@ class InvasionDirector private constructor(
         val timeTier = (track.eligibleTicks / spec.rules.timeTierTicks).toInt()
         val intensity = track.forcedIntensity?.also { track.forcedIntensity = null }
             ?: (timeTier + track.outcomeAdjustment).coerceIn(0, spec.rules.maximumIntensity)
-        val id = "${kind.name.lowercase()}:${primary.playerId}:${track.encounterSequence}"
+        val id = debugId ?: "${kind.name.lowercase()}:${primary.playerId}:${track.encounterSequence}"
         val size = EncounterPolicy.memberCount(kind, intensity, participants.size, spec.rules)
         val waves = if (kind == EncounterKind.SCOUT) {
             listOf(RosterPlanner.planWave(spec.recruits, kind, intensity, 0, size, id, state.worldSeed))
@@ -526,6 +527,11 @@ class InvasionDirector private constructor(
     companion object {
         private val JSON = Json { encodeDefaults = true }
         fun create(worldSeed: Long, spec: InvasionRuntimeSpec) = restore(DirectorSnapshot(worldSeed = worldSeed), spec)
+        internal fun debug(state: DirectorSnapshot, spec: InvasionRuntimeSpec, id: String,
+                           selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint): InvasionDirector {
+            spec.requireValid()
+            return InvasionDirector(state, spec, selectDeparture, id)
+        }
         fun restore(snapshot: DirectorSnapshot, spec: InvasionRuntimeSpec,
                     selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint = { _, proposed -> proposed }): InvasionDirector {
             spec.requireValid()

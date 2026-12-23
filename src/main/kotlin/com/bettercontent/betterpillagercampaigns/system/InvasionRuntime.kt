@@ -1,6 +1,7 @@
 package com.bettercontent.betterpillagercampaigns.system
 
 import com.bettercontent.betterpillagercampaigns.PillagerCampaignsMod
+import com.bettercontent.betterpillagercampaigns.CampaignDebug
 import com.bettercontent.betterpillagercampaigns.core.BlockPoint
 import com.bettercontent.betterpillagercampaigns.core.DirectorEffect
 import com.bettercontent.betterpillagercampaigns.core.EffectKind
@@ -74,7 +75,8 @@ object InvasionRuntime {
         recipients.forEach { player ->
             player.playNotifySound(SoundEvents.RAID_HORN.get(), SoundSource.HOSTILE, 1.1f, 0.85f)
             GameplayNotices.send(player, GameplayNotice("campaign:${effect.invasionId}:warning", NoticeTheme.COMBAT,
-                Component.literal("Pillager assault forming"), Component.literal("You have two minutes.")))
+                Component.literal("Pillager assault forming"), Component.literal(
+                    if (effect.invasionId.startsWith("debug:")) "Debug assault approaching." else "You have two minutes.")))
         }
         return recipients.isNotEmpty()
     }
@@ -112,7 +114,7 @@ object InvasionRuntime {
         effect: DirectorEffect,
     ): Boolean {
         val server = level.server
-        if (!freshTargetEligible(target) || target.serverLevel() !== level) return rejected(level, effect, "target_ineligible")
+        if (!freshTargetEligible(target, effect.invasionId) || target.serverLevel() !== level) return rejected(level, effect, "target_ineligible")
         val anchor = effect.anchor?.takeIf { it.dimension == level.dimension().location().toString() } ?: return false
         val anchorPos = BlockPos(anchor.x, anchor.y, anchor.z)
         val targetPos = target.blockPosition()
@@ -126,8 +128,9 @@ object InvasionRuntime {
 
         // Resolve the persisted encounter tier rather than inferring it from wave index: later
         // intensity tiers also have a first wave, and retries keep the same saved invasion.
-        val firstTier = PillagerWorldData.get(server).snapshot().tracks[effect.playerId]?.invasion
-            ?.takeIf { it.invasionId == effect.invasionId }?.intensity == 0
+        val invasion = CampaignDebug.invasion(effect.invasionId)
+            ?: PillagerWorldData.get(server).snapshot().tracks[effect.playerId]?.invasion
+        val firstTier = invasion?.takeIf { it.invasionId == effect.invasionId }?.intensity == 0
         val prepared = missing.zip(positions).mapNotNull { (member, pos) ->
             // Old saved tier-zero waves can still reference an archer from the previous roster.
             // Materialize that member as a native-crossbow pillager without changing saved IDs.
@@ -241,6 +244,8 @@ object InvasionRuntime {
         spawnTicks.size
     }
 
+    fun spawnsThisTick(now: Long): Int = synchronized(spawnTicks) { spawnTicks.count { it == now } }
+
     private fun assaultPrey(mob: Mob, level: ServerLevel): LivingEntity? {
         fun eligible(other: LivingEntity): Boolean =
             (other is Animal || other is WaterAnimal || other is AmbientCreature || other is WanderingTrader) &&
@@ -265,7 +270,8 @@ object InvasionRuntime {
                 if (mob.target !== prey) mob.target = prey
                 return
             }
-            if (PillagerWorldData.get(level.server).isPillaging(tag.getString(INVASION_TAG))) {
+            val id = tag.getString(INVASION_TAG)
+            if (CampaignDebug.invasion(id)?.pillageUntilTick != null || PillagerWorldData.get(level.server).isPillaging(id)) {
                 mob.target = null
                 mob.navigation.stop()
                 return
@@ -325,10 +331,14 @@ object InvasionRuntime {
     fun memberId(entity: Entity?): String? =
         (entity as? Mob)?.persistentData?.getString(MEMBER_TAG)?.takeIf(String::isNotBlank)
 
-    internal fun freshTargetEligible(player: ServerPlayer): Boolean =
-        player.isAlive && player.gameMode.gameModeForPlayer == GameType.SURVIVAL &&
-            player.serverLevel().dimension() == Level.OVERWORLD &&
-            com.bettercontent.betterpillagercampaigns.PillagerCampaignsEvents.regionFamiliar(player)
+    internal fun freshTargetEligible(player: ServerPlayer, invasionId: String? = null): Boolean {
+        if (!player.isAlive || player.gameMode.gameModeForPlayer != GameType.SURVIVAL ||
+            player.serverLevel().dimension() != Level.OVERWORLD) return false
+        val run = CampaignDebug.forPlayer(player.uuid.toString())
+        if (run != null && run.id == invasionId && run.familiar(BlockPoint(Level.OVERWORLD.location().toString(),
+                player.blockX, player.blockY, player.blockZ))) return true
+        return com.bettercontent.betterpillagercampaigns.PillagerCampaignsEvents.regionFamiliar(player)
+    }
 
     private fun player(server: MinecraftServer, playerId: String): ServerPlayer? =
         runCatching { java.util.UUID.fromString(playerId) }.getOrNull()?.let(server.playerList::getPlayer)

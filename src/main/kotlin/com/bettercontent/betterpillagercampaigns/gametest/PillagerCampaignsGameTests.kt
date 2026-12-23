@@ -1,6 +1,7 @@
 package com.bettercontent.betterpillagercampaigns.gametest
 
 import com.bettercontent.betterpillagercampaigns.PillagerCampaignsMod
+import com.bettercontent.betterpillagercampaigns.CampaignDebug
 import com.bettercontent.betterpillagercampaigns.PillagerCampaignsEvents
 import com.bettercontent.betterpillagercampaigns.core.*
 import com.bettercontent.betterpillagercampaigns.system.InjuryCompat
@@ -45,6 +46,81 @@ import slimeknights.tconstruct.library.tools.item.ranged.ModifiableCrossbowItem
 @GameTestHolder(PillagerCampaignsMod.MOD_ID)
 @PrefixGameTestTemplate(false)
 object PillagerCampaignsGameTests {
+    @JvmStatic
+    @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena", batch = "campaign_debug", timeoutTicks = 650)
+    fun debugCommandsUseRealRouteAndRetireOnlyTheirSession(helper: GameTestHelper) {
+        val base = helper.absolutePos(BlockPos(1, 2, 1))
+        buildSurface(helper, base)
+        val server = helper.level.server
+        val player = ServerPlayer(server, helper.level, GameProfile(UUID.randomUUID(), "DebugCampaign"))
+        val connection = Connection(PacketFlow.SERVERBOUND)
+        val channel = EmbeddedChannel(connection)
+        server.playerList.placeNewPlayer(connection, player)
+        player.setGameMode(GameType.SURVIVAL)
+        player.moveTo(base.x + 11.5, base.y.toDouble(), base.z + 7.5)
+        val id = player.uuid.toString()
+        val neighbor = ServerPlayer(server, helper.level, GameProfile(UUID.randomUUID(), "RaidNeighbor"))
+        val secondConnection = Connection(PacketFlow.SERVERBOUND)
+        val secondChannel = EmbeddedChannel(secondConnection)
+        server.playerList.placeNewPlayer(secondConnection, neighbor)
+        neighbor.setGameMode(GameType.SURVIVAL)
+        neighbor.moveTo(base.x + 12.5, base.y.toDouble(), base.z + 11.5)
+        val source = player.createCommandSourceStack().withPermission(2).withSuppressedOutput()
+        val dispatcher = server.commands.dispatcher
+        val root = "better_pillager_campaigns"
+        fun command(text: String) = dispatcher.execute("$root $text", source)
+        helper.assertTrue(!dispatcher.root.getChild(root).canUse(source.withPermission(0)), "Non-operator command access")
+        for (cmd in listOf("help", "status", "inspect", "gauntlet", "pause", "list"))
+            helper.assertTrue(command(cmd) == 1, "Failed debug command: $cmd")
+        val run = CampaignDebug.forPlayer(id)!!
+        val initial = run.tick
+        val original = PillagerWorldData.get(server).snapshot().tracks[id]
+        var elapsed = 0
+        var staged = false
+        var advanced = false
+        helper.onEachTick {
+            elapsed++
+            if (elapsed == 25) {
+                helper.assertTrue(run.tick == initial && command("advance") == 0, "Paused director moved")
+                helper.assertTrue(command("resume") == 1, "Resume failed")
+            }
+            val invasion = run.track.invasion ?: return@onEachTick
+            if (!staged) {
+                staged = true
+                helper.assertTrue(!invasion.adminExpedited && command("advance") == 1, "Expected normal travel")
+                // Same short, real opening and witness as the lethality fixture, not a mocked spawn.
+                val origin = BlockPoint("minecraft:overworld", base.x, base.y, base.z + 7)
+                val target = invasion.routeTarget!!
+                invasion.strategicOrigin = origin
+                VirtualCampaignRouting.enqueue(helper.level, VirtualCampaignRouting.Request(id, run.id, origin, target, id),
+                    target, VirtualCampaignRouting.Band(8, 8), emptyList(), 6)
+            }
+            if (invasion.warningIssued && !advanced) {
+                advanced = true
+                helper.assertTrue(command("advance") == 1, "Could not advance a warned route")
+            }
+            val live = InvasionRuntime.liveMembers(server, run.id)
+            if (live.isEmpty()) return@onEachTick
+            helper.assertTrue(advanced && live.size <= 6 && live.all { it.target === player }, "Unexpected debug packet")
+            val saved = PillagerWorldData.get(server).save(net.minecraft.nbt.CompoundTag())
+            val reloaded = PillagerWorldData.load(saved, helper.level.seed)
+            helper.assertTrue(reloaded.snapshot().tracks[id] == original && !reloaded.regionFamiliar(id, invasion.routeTarget!!),
+                "Debug campaign or temporary familiarity entered saved state")
+            val ordinary = reloaded.snapshot().tracks.getValue(neighbor.uuid.toString())
+            helper.assertTrue(ordinary.eligibleTicks in 1L..(elapsed + 20L) && ordinary.joinedInvasionId == null &&
+                ordinary.invasion == null && invasion.participantPlayerIds == listOf(id) && command("stop RaidNeighbor") == 0,
+                "Nearby player's ordinary schedule or membership changed: $ordinary")
+            helper.assertTrue(command("inspect") == 1 && command("stop") == 1 && command("stop") == 0, "Stop must be scoped")
+            helper.assertTrue(CampaignDebug.forPlayer(id) == null && live.all { it.isRemoved } &&
+                VirtualCampaignRouting.targetId(run.id) == null, "Debug members or route survived stop")
+            server.playerList.remove(player)
+            server.playerList.remove(neighbor)
+            channel.finishAndReleaseAll()
+            secondChannel.finishAndReleaseAll()
+            helper.succeed()
+        }
+    }
+
     private fun regionalPresenceSurvivesNativeSaveAndBlocksFreshPackets(helper: GameTestHelper) {
         val base = helper.absolutePos(BlockPos(1, 2, 1))
         buildSurface(helper, base)
