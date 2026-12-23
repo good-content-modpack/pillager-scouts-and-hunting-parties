@@ -88,14 +88,14 @@ class PillagerWorldData private constructor(private var restored: DirectorSnapsh
         internal fun load(tag: CompoundTag, worldSeed: Long): PillagerWorldData {
             val schema = tag.getInt("schema")
             if (schema !in 2..DirectorSnapshot.CURRENT_SCHEMA_VERSION || (!tag.contains("snapshot") && !tag.contains("snapshotBytes"))) {
-                if (!tag.isEmpty) PillagerCampaignsMod.LOGGER.warn("Discarding unsupported Better Pillager Campaigns state schema {}", schema)
+                if (!tag.isEmpty) PillagerCampaignsMod.LOGGER.warn("Discarding unsupported Pillager Scouts & Hunting Parties state schema {}", schema)
                 return PillagerWorldData(DirectorSnapshot(worldSeed = worldSeed))
             }
             var snapshot = runCatching { JSON.decodeFromString<DirectorSnapshot>(
                 if (tag.contains("snapshotBytes")) String(tag.getByteArray("snapshotBytes"), Charsets.UTF_8)
                 else tag.getString("snapshot")) }
                 .getOrElse { error ->
-                    PillagerCampaignsMod.LOGGER.error("Invalid Better Pillager Campaigns invasion state; starting fresh", error)
+                    PillagerCampaignsMod.LOGGER.error("Invalid Pillager Scouts & Hunting Parties invasion state; starting fresh", error)
                     DirectorSnapshot(worldSeed = worldSeed)
                 }
             if (schema == 2) {
@@ -107,7 +107,7 @@ class PillagerWorldData private constructor(private var restored: DirectorSnapsh
                     }
                 }
                 PillagerCampaignsMod.LOGGER.warn(
-                    "Migrated Better Pillager Campaigns schema 2 clocks to schema 4; active near-player campaigns were cleared")
+                    "Migrated Pillager Scouts & Hunting Parties schema 2 clocks to schema 4; active near-player campaigns were cleared")
             }
             if (schema == 3) {
                 snapshot = snapshot.copy(schemaVersion = DirectorSnapshot.CURRENT_SCHEMA_VERSION,
@@ -127,7 +127,7 @@ class PillagerWorldData private constructor(private var restored: DirectorSnapsh
                     }
                 }
                 PillagerCampaignsMod.LOGGER.warn(
-                    "Migrated Better Pillager Campaigns schema 3 active encounters to virtual strategic travel")
+                    "Migrated Pillager Scouts & Hunting Parties schema 3 active encounters to virtual strategic travel")
             }
             // Older worlds retain cadence/encounters but start with no invented presence history.
             snapshot = snapshot.copy(schemaVersion = DirectorSnapshot.CURRENT_SCHEMA_VERSION)
