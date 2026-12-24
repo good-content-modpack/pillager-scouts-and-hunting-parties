@@ -58,7 +58,7 @@ def main():
             break
         fail('Cached Gradle plugin contains the wrong wrapper bytes')
     else:
-        cache = Path.home() / '.cache/better-content/gradle'
+        cache = Path.home() / '.cache/good-content/gradle'
         cache.mkdir(parents=True, exist_ok=True)
         archive_path = cache / f'gradle-{version}-bin.zip'
         if archive_path.exists():

@@ -7,5 +7,5 @@ pluginManagement {
     }
 }
 
-rootProject.name = "better-pillager-campaigns"
+rootProject.name = "pillager-scouts-and-hunting-parties"
 include("invasion-core", "runner")

@@ -35,14 +35,14 @@ ordering="NONE"
 side="BOTH"
 
 [[dependencies.${modId}]]
-modId="better_deaths_door"
+modId="deaths_door"
 mandatory=false
 versionRange="[1.0.0,)"
 ordering="AFTER"
 side="BOTH"
 
 [[dependencies.${modId}]]
-modId="better_gameplay_notices"
+modId="hud_notifications"
 mandatory=true
 versionRange="[1.0.1,)"
 ordering="AFTER"

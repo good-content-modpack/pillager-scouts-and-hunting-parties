@@ -28,7 +28,7 @@ group = property("mod_group") as String
 version = modVersion
 
 base {
-    archivesName.set("better-pillager-campaigns")
+    archivesName.set("pillager-scouts-and-hunting-parties")
 }
 
 evaluationDependsOn(":invasion-core")
@@ -83,7 +83,7 @@ minecraft {
         }
         create("server") {
             workingDirectory(if (probeSeed == null) project.file("run/campaign-harness-server") else probeDirectory)
-            if (probeSeed == null) property("better_pillager_campaigns.harness", "true")
+            if (probeSeed == null) property("pillager_scouts.harness", "true")
             else property("probe.kind", probeKind)
             property("mixin.env.remapRefMap", "true")
             property("mixin.env.refMapRemappingFile", file("build/createSrgToMcp/output.srg").absolutePath)
@@ -116,17 +116,17 @@ repositories {
     maven("https://www.cursemaven.com") { content { includeGroup("curse.maven") } }
     ivy {
         name = "downedPlayerRevivalLocal"
-        url = uri(betterContentJar("better-deaths-door", "better-deaths-door-1.0.0.jar").parentFile)
+        url = uri(betterContentJar("deaths-door-injuries-and-treatment", "deaths-door-injuries-and-treatment-1.0.0.jar").parentFile)
         patternLayout { artifact("[artifact]-[revision].[ext]") }
         metadataSources { artifact() }
-        content { includeModule("bettercontent.local", "better-deaths-door") }
+        content { includeModule("goodcontent.local", "deaths-door-injuries-and-treatment") }
     }
     ivy {
         name = "gameplayNoticesLocal"
-        url = uri(betterContentJar("better-gameplay-notices", "better-gameplay-notices-1.0.1.jar").parentFile)
+        url = uri(betterContentJar("hud-notification-library", "hud-notification-library-1.0.1.jar").parentFile)
         patternLayout { artifact("[artifact]-[revision].[ext]") }
         metadataSources { artifact() }
-        content { includeModule("bettercontent.local", "better-gameplay-notices") }
+        content { includeModule("goodcontent.local", "hud-notification-library") }
     }
 }
 
@@ -160,10 +160,10 @@ dependencies {
     runtimeOnly(fg.deobf("curse.maven:tconstruct-74072:8944121"))
     runtimeOnly(fg.deobf("curse.maven:mantle-74924:9446748"))
     testImplementation(kotlin("test"))
-    compileOnly(fg.deobf("bettercontent.local:better-deaths-door:1.0.0"))
-    runtimeOnly(fg.deobf("bettercontent.local:better-deaths-door:1.0.0"))
-    compileOnly(fg.deobf("bettercontent.local:better-gameplay-notices:1.0.1"))
-    runtimeOnly(fg.deobf("bettercontent.local:better-gameplay-notices:1.0.1"))
+    compileOnly(fg.deobf("goodcontent.local:deaths-door-injuries-and-treatment:1.0.0"))
+    runtimeOnly(fg.deobf("goodcontent.local:deaths-door-injuries-and-treatment:1.0.0"))
+    compileOnly(fg.deobf("goodcontent.local:hud-notification-library:1.0.1"))
+    runtimeOnly(fg.deobf("goodcontent.local:hud-notification-library:1.0.1"))
     pillageMapped(fg.deobf("curse.maven:it-takes-a-pillage-635843:10238575"))
     runtimeOnly(files(pillageFixture))
     runtimeOnly(fg.deobf("curse.maven:savage-and-ravage-381736:7115735"))
@@ -308,7 +308,7 @@ val stageRuntimeJar by tasks.registering(Copy::class) {
     dependsOn(tasks.named("reobfJar"))
     from(layout.buildDirectory.file("reobfJar/output.jar"))
     into(layout.buildDirectory.dir("libs"))
-    rename { "better-pillager-campaigns-${modVersion}.jar" }
+    rename { "pillager-scouts-and-hunting-parties-${modVersion}.jar" }
 }
 
 tasks.assemble {

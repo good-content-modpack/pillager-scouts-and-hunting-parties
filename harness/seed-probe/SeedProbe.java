@@ -1,8 +1,8 @@
-package com.bettercontent.betterpillagercampaigns.probe;
+package com.goodcontent.pillagerscouts.probe;
 
-import com.bettercontent.betterpillagercampaigns.core.BlockPoint;
-import com.bettercontent.betterpillagercampaigns.data.PillagerWorldData;
-import com.bettercontent.betterpillagercampaigns.system.InvasionRuntime;
+import com.goodcontent.pillagerscouts.core.BlockPoint;
+import com.goodcontent.pillagerscouts.data.PillagerWorldData;
+import com.goodcontent.pillagerscouts.system.InvasionRuntime;
 import com.mojang.authlib.GameProfile;
 import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.core.BlockPos;
@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.UUID;
 
 /** Test source only. One fresh default overworld, one stationary, connected survival target. */
-@Mod.EventBusSubscriber(modid = "better_pillager_campaigns")
+@Mod.EventBusSubscriber(modid = "pillager_scouts")
 public final class SeedProbe {
     private static final String KIND = System.getProperty("probe.kind");
     private static ServerPlayer player;
@@ -57,7 +57,7 @@ public final class SeedProbe {
             var target = new BlockPoint("minecraft:overworld", player.getBlockX(), player.getBlockY(), player.getBlockZ());
             // Accelerate only the regional-presence prerequisite and dispatch timer.
             for (int i = 0; i < 36000; i++) data.recordPresence(player.getStringUUID(), target);
-            server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), "better_pillager_campaigns force " + KIND + " SeedProbe");
+            server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), "pillager_scouts force " + KIND + " SeedProbe");
         }
         if (tick < 60 || tick % 10 != 0) return;
         var track = data.snapshot().getTracks().get(player.getStringUUID());
