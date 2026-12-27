@@ -13,9 +13,18 @@ import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
 import kotlin.math.abs
 
+internal fun <T> activeSearchCount(jobs: Collection<T>, complete: (T) -> Boolean): Int = jobs.count { !complete(it) }
+
+/** The caller stores completed outcomes in FIFO order, separate from the active-search budget. */
+internal fun <T> excessCompletedSearches(completed: List<T>, maximum: Int, expired: (T) -> Boolean): List<T> {
+    val (stale, retained) = completed.partition(expired)
+    return stale + retained.take((retained.size - maximum).coerceAtLeast(0))
+}
+
 /** One transient, bounded connectivity proof per campaign; never force-loads terrain. */
 internal object VirtualCampaignRouting {
     private const val MAX_JOBS = 3
+    private const val MAX_COMPLETED = 3
     private const val EXPANSIONS_PER_TICK = 128
     private const val TOTAL_EXPANSIONS = 16_384
     private const val MAX_SAVED_CHUNKS = 192
@@ -47,7 +56,10 @@ internal object VirtualCampaignRouting {
     }
 
     fun onResidencyChange(pos: ChunkPos) {
-        jobs.values.forEach { it.view.invalidate(pos) }
+        jobs.values.forEach { job ->
+            job.view.invalidate(pos)
+            job.done?.proof?.view?.invalidate(pos)
+        }
         proofs.values.forEach { it.view.invalidate(pos) }
     }
 
@@ -55,7 +67,15 @@ internal object VirtualCampaignRouting {
         jobs[request.id]?.let { if (it.request != request) jobs.remove(request.id) }
         return jobs.containsKey(request.id)
     }
-    fun hasCapacity() = jobs.size < MAX_JOBS
+    fun hasCapacity() = activeSearchCount(jobs.values) { it.done != null } < MAX_JOBS
+
+    private fun pruneCompleted() {
+        val completed = jobs.values.filter { it.done != null }
+        val expired = excessCompletedSearches(completed, MAX_COMPLETED) { job ->
+            job.completedAt?.let { job.level.gameTime - it >= MAX_TICKS } == true
+        }
+        expired.forEach { jobs.remove(it.request.id) }
+    }
 
     fun enqueue(level: ServerLevel, request: Request, goal: BlockPoint, band: Band,
                 excluded: List<BlockPoint>, packetSize: Int) {
@@ -68,14 +88,17 @@ internal object VirtualCampaignRouting {
 
     /** Round-robin one search slice per tick, regardless of waiting campaigns. */
     fun tick() {
+        pruneCompleted()
         val first = jobs.entries.firstOrNull { it.value.done == null } ?: return
         val key = first.key
         val job = jobs.remove(key) ?: return
         job.advance()
         jobs[key] = job
+        pruneCompleted()
     }
 
     fun poll(request: Request): StrategicRouteObservation? {
+        pruneCompleted()
         if (!busy(request)) return null
         val job = jobs[request.id] ?: return null
         val outcome = job.done ?: return null
@@ -140,6 +163,8 @@ internal object VirtualCampaignRouting {
         val expanded: Int get() = solver?.expanded ?: 0
         var done: Outcome? = null
             private set
+        var completedAt: Long? = null
+            private set
         var searchMicros = 0L
             private set
         var maxSliceMicros = 0L
@@ -148,6 +173,7 @@ internal object VirtualCampaignRouting {
         fun advance() {
             val start = System.nanoTime()
             try { advanceSlice() } finally {
+                if (done != null) completedAt = level.gameTime
                 val elapsed = (System.nanoTime() - start) / 1_000
                 searchMicros += elapsed
                 maxSliceMicros = maxOf(maxSliceMicros, elapsed)

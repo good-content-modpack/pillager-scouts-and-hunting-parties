@@ -5,9 +5,12 @@ public final class FeatureTelemetry {
     private FeatureTelemetry() {}
     public static void rejected(PlaytestLog log, PlaytestLog.Context context, String invasion, int wave, String effect, String reason) {
         log.debug("materialization", "campaign.packet", context, "rejected", reason,
-                () -> PlaytestLog.fields("invasion", invasion, "wave", wave, "effect", effect));
+                () -> PlaytestLog.fields("invasion", log.correlationToken("operation", invasion), "wave", wave,
+                        "effect", log.correlationToken("effect", effect)));
     }
     public static void packet(PlaytestLog log, String invasion, int wave, int members, String effect) {
-        log.event("materialization", "campaign.packet", "server", "inserted", "native_insertion", () -> PlaytestLog.fields("invasion", invasion, "wave", wave, "members", members, "effect", effect));
+        log.event("materialization", "campaign.packet", "server", "inserted", "native_insertion",
+                () -> PlaytestLog.fields("invasion", log.correlationToken("operation", invasion), "wave", wave, "members", members,
+                        "effect", log.correlationToken("effect", effect)));
     }
 }

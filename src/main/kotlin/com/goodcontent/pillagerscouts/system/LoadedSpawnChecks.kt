@@ -35,7 +35,9 @@ internal object LoadedSpawnChecks {
                 val key = current.x + dx to current.z + dz
                 if (key in seen || maxOf(abs(key.first - anchor.x), abs(key.second - anchor.z)) > PACKET_RADIUS) return@forEach
                 (1 downTo -2).asSequence().map { dy -> BlockPos(key.first, current.y + dy, key.second) }
-                    .firstOrNull { exactColumn(level, it) && local.allowsWalk(current.point(), it.point()) }
+                    // Every hop must also work back toward the route anchor. A one-way drop
+                    // can otherwise produce an apparently valid recruit trapped below the witness.
+                    .firstOrNull { exactColumn(level, it) && local.allowsRoundTrip(current.point(), it.point()) }
                     ?.let { seen.add(key); queue.add(it) }
             }
         }

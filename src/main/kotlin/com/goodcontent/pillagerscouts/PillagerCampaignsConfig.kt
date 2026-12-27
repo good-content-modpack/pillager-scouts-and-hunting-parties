@@ -96,7 +96,9 @@ object PillagerCampaignsConfig {
         activeIdleTicks = activeIdle.get().toLong(),
         targetUnavailableTicks = targetUnavailable.get().toLong(),
         globalCampaignMobCap = globalCap.get(),
-        maximumSpawnsPerTick = perTickCap.get(),
-        maximumSpawnsPerSecond = maxOf(perTickCap.get(), perSecondCap.get()),
+        maximumSpawnsPerTick = effectiveCampaignTickCap(perTickCap.get(), perSecondCap.get()),
+        maximumSpawnsPerSecond = perSecondCap.get(),
     )
 }
+
+internal fun effectiveCampaignTickCap(tick: Int, second: Int): Int = minOf(tick, second)

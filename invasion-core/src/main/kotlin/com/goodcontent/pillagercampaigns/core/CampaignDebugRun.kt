@@ -59,7 +59,7 @@ class CampaignDebugRun(
                 it.invasionId == id && it.target == invasion.routeTarget && it.route.isNotEmpty()
             }) {
             invasion.scheduledArrivalEligibleTick = maxOf(invasion.scheduledArrivalEligibleTick,
-                track.eligibleTicks + frame.elapsedTicks + rules.assaultWarningSurfaceTicks)
+                invasion.eligibleClock(track.eligibleTicks) + frame.elapsedTicks + rules.assaultWarningSurfaceTicks)
         }
         return director.transition(frame)
     }
@@ -77,12 +77,12 @@ class CampaignDebugRun(
                     invasion.pillageUntilTick != null -> return "Post-death retirement in progress"
                     invasion.phase == InvasionPhase.APPROACHING -> {
                         if (invasion.strategicTravelMilliBlocks < invasion.strategicJourneyTotalMilliBlocks ||
-                            track.eligibleTicks < invasion.scheduledArrivalEligibleTick - rules.assaultWarningSurfaceTicks) {
+                            invasion.eligibleClock(track.eligibleTicks) < invasion.scheduledArrivalEligibleTick - rules.assaultWarningSurfaceTicks) {
                             invasion.strategicTravelMilliBlocks = invasion.strategicJourneyTotalMilliBlocks
                             invasion.strategicPosition = invasion.routeTarget
-                            invasion.scheduledArrivalEligibleTick = track.eligibleTicks + rules.assaultWarningSurfaceTicks
+                            invasion.scheduledArrivalEligibleTick = invasion.eligibleClock(track.eligibleTicks) + rules.assaultWarningSurfaceTicks
                         } else if (invasion.warningIssued && invasion.strategicFrontier == StrategicFrontier.OPEN) {
-                            invasion.scheduledArrivalEligibleTick = track.eligibleTicks
+                            invasion.scheduledArrivalEligibleTick = invasion.eligibleClock(track.eligibleTicks)
                         } else return "Waiting for a validated route and warning: ${invasion.lastRouteFailure}"
                     }
                     invasion.phase == InvasionPhase.ACTIVE -> {
@@ -90,7 +90,7 @@ class CampaignDebugRun(
                         if (invasion.currentWave == invasion.waves.lastIndex) return "Final wave; defeat it or stop the run"
                         if (wave.materializedMembers != wave.members.size || wave.startedTick < 0 || state.pendingEffects.isNotEmpty())
                             return "Wave has not fully materialized"
-                        wave.startedTick = state.tick - rules.waveProgressTimeoutTicks
+                        wave.startedActiveTick = invasion.activeTicks - rules.waveProgressTimeoutTicks
                     }
                     else -> return "Waiting for ${invasion.phase}"
                 }

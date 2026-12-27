@@ -94,6 +94,33 @@ public final class PlaytestLogContractTest {
         check(parse.apply(valid + "x".repeat(16385)).equals("UNKNOWN"), "unbounded metadata accepted");
         check(parse.apply("schema=\\uZZZZ").equals("UNKNOWN"), "malformed properties raised into gameplay");
     }
+    @Test public void sinkFailuresStayBoundedAndNeverBecomeSuccessfulEmits() {
+        AtomicLong now = new AtomicLong();
+        List<String> records = new ArrayList<>();
+        PlaytestLog log = new PlaytestLog("test_mod", new PlaytestLog.Sink() {
+            public boolean enabled(String category, String level) {
+                if (category.equals("failed_enable")) throw new IllegalStateException("no logger");
+                return true;
+            }
+            public void write(String category, String level, String message) {
+                if (category.equals("failed_write") || (category.equals("summary") && now.get() == 60_000_000_000L))
+                    throw new IllegalStateException("sink unavailable");
+                records.add(message);
+            }
+        }, now::get, new Properties());
+        check(!log.enabled("failed_enable"), "throwing enable should behave as disabled");
+        log.event("failed_enable", "ignored", "server", "observed", "test", () -> { throw new AssertionError("failed enable evaluated payload"); });
+        log.event("failed_write", "ignored", "server", "observed", "test", () -> "");
+        now.set(30_000_000_000L); log.summary("server");
+        check(records.get(0).contains("attempted=1 emitted=0 suppressed=0 failed=1"), "failed write counted as success");
+        log.event("ordinary", "works", "server", "observed", "test", () -> "");
+        now.set(60_000_000_000L); log.summary("server");
+        check(log.aggregationKeys() == 0, "failing summary retained stale work");
+        log.event("ordinary", "continues", "server", "observed", "test", () -> "");
+        now.set(90_000_000_000L); log.summary("server");
+        check(records.get(records.size() - 1).contains("attempted=1 emitted=1 suppressed=0 failed=0"), "failure contaminated next window");
+    }
+
     @Test public void concurrentProducersShareOneBudget() throws Exception {
         Capture sink = new Capture(); PlaytestLog log = new PlaytestLog("test_mod", sink, () -> 0L, new Properties());
         List<Thread> threads = new ArrayList<>();
@@ -110,6 +137,7 @@ public final class PlaytestLogContractTest {
         tests.disabledIsLazyAndStatusIsExplicit(); tests.globalBudgetSummariesAndTeardownDoNotRearmAllowance();
         tests.boundedCardinalityEscapingAndLength(); tests.traceRequiresValidMatchingFocusAndExpiresWithoutRearming();
         tests.concurrentProducersShareOneBudget(); tests.sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata();
-        System.out.println("PlaytestLog contract: 6 cases passed");
+        tests.sinkFailuresStayBoundedAndNeverBecomeSuccessfulEmits();
+        System.out.println("PlaytestLog contract: 7 cases passed");
     }
 }

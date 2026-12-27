@@ -116,6 +116,7 @@ data class WavePlan(
     var queuedMembers: Int = 0,
     var materializedMembers: Int = 0,
     var startedTick: Long = -1L,
+    var startedActiveTick: Long? = null,
 )
 
 @Serializable
@@ -156,9 +157,19 @@ data class InvasionState(
     var strategicFrontier: StrategicFrontier = StrategicFrontier.UNKNOWN,
     var validatedAnchor: BlockPoint? = null,
     var adminExpedited: Boolean = false,
+    // The legacy world tick is still useful for logs, but is not a pause-aware deadline.
+    var lastCombatActiveTick: Long? = null,
+    var encounterEligibleTick: Long? = null,
+    var routePursuedPlayerId: String? = null,
+    var warningDeliveredAtEligibleTick: Long? = null,
 ) {
+    fun eligibleClock(ownerEligibleTick: Long): Long = encounterEligibleTick ?: ownerEligibleTick
     val members: List<MemberPlan> get() = waves.flatMap(WavePlan::members)
     val threatBudget: Int get() = waves.sumOf(WavePlan::budget)
+
+    internal fun detachedCopy() = copy(participantPlayerIds = participantPlayerIds.toList(),
+        waves = waves.map { it.copy(members = it.members.toList()) }, defeatedMemberIds = defeatedMemberIds.toMutableSet(),
+        observedCells = LinkedHashMap(observedCells), usedAnchors = usedAnchors.toMutableList(), strategicRoute = strategicRoute.toMutableList())
 }
 
 @Serializable
@@ -185,8 +196,21 @@ data class DirectorSnapshot(
     val tracks: MutableMap<String, PlayerPressureTrack> = linkedMapOf(),
     val pendingEffects: MutableMap<String, DirectorEffect> = linkedMapOf(),
     val regionalPresence: MutableMap<String, RegionalPresence> = linkedMapOf(),
+    // A deleted/reset player track cannot make a new encounter reuse a persisted entity's identity.
+    var campaignGeneration: Long = 0L,
 ) {
     companion object { const val CURRENT_SCHEMA_VERSION: Int = 5 }
+
+    fun snapshotTracks(): Map<String, PlayerPressureTrack> = copyTracks()
+
+    private fun copyTracks(): MutableMap<String, PlayerPressureTrack> =
+        tracks.mapValuesTo(linkedMapOf()) { (_, track) -> track.copy(invasion = track.invasion?.detachedCopy()) }
+
+    fun detachedCopy() = copy(tracks = copyTracks(),
+        pendingEffects = pendingEffects.mapValuesTo(linkedMapOf()) { (_, effect) -> effect.detachedCopy() },
+        regionalPresence = regionalPresence.mapValuesTo(linkedMapOf()) { (_, presence) ->
+            presence.copy(cells = presence.cells.mapValuesTo(linkedMapOf()) { (_, cell) -> cell.copy() })
+        })
 }
 
 @Serializable enum class EffectKind { WARN, MATERIALIZE, RETIRE }
@@ -206,12 +230,15 @@ data class DirectorEffect(
     private val strategicFrontier: StrategicFrontier = StrategicFrontier.OPEN,
     private val validateApproach: Boolean = true,
     val announceWave: Boolean = false,
-)
+    val abbreviatedWarning: Boolean = false,
+) {
+    internal fun detachedCopy() = copy(members = members.toList(), participantPlayerIds = participantPlayerIds.toList())
+}
 
 @Serializable data class EffectResult(val effectId: String, val successful: Boolean = true)
 @Serializable data class MemberDefeatObservation(val invasionId: String, val memberId: String)
 @Serializable data class CombatObservation(val invasionId: String)
-@Serializable data class TargetDeathObservation(val playerId: String)
+@Serializable data class TargetDeathObservation(val playerId: String, val expectedInvasionId: String? = null)
 
 @Serializable
 sealed interface DirectorCommand {

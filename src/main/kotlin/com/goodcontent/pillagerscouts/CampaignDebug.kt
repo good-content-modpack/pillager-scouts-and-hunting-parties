@@ -84,7 +84,7 @@ internal object CampaignDebug {
 
     fun tick(server: MinecraftServer) {
         if (sessions.isEmpty() || server.overworld().gameTime % 20L != 0L) return
-        val normal = PillagerWorldData.get(server).snapshot().tracks.values
+        val normal = PillagerWorldData.get(server).snapshotTracks().values
         for ((id, session) in sessions.toMap()) {
             val player = server.playerList.getPlayer(java.util.UUID.fromString(id))
             if (player == null) { stop(server, id); continue }
@@ -92,9 +92,8 @@ internal object CampaignDebug {
             if (run.paused) continue
             val players = listOf(run.observe(PillagerCampaignsEvents.observePlayer(player)))
             val routes = PillagerCampaignsEvents.routes(server, players, listOf(run.track), run.rules)
-            val now = server.overworld().gameTime
             val population = population(server, normal)
-            val recent = InvasionRuntime.spawnsLastSecond(now)
+            val recent = InvasionRuntime.spawnsLastSecond(server)
             val frame = DirectorFrame(20L, players, strategicRoutes = routes,
                 memberDefeats = session.defeats.toList(),
                 combat = if (session.combat) listOf(CombatObservation(run.id)) else emptyList(),
@@ -103,17 +102,14 @@ internal object CampaignDebug {
             session.defeats.clear()
             session.combat = false
             session.died = false
-            // A previously queued packet may still be waiting for nonblocking terrain reads.
-            // Check the real remaining capacity again before executing it, not just when queued.
-            val available = minOf(run.rules.maximumSpawnsPerTick - InvasionRuntime.spawnsThisTick(now),
-                run.rules.maximumSpawnsPerSecond - recent, run.rules.globalCampaignMobCap - population)
             val effects = run.transition(frame).effects.filter {
-                it.kind != EffectKind.MATERIALIZE || (it.members.size <= available && players.single().let { target ->
+                it.kind != EffectKind.MATERIALIZE || players.single().let { target ->
                     target.eligible && target.physicallyAvailable && target.surfaceEligible && target.regionFamiliar
-                })
+                }
             }
-            val results = InvasionRuntime.execute(server, effects)
-            if (results.isNotEmpty()) run.transition(DirectorFrame(0, effectResults = results))
+            InvasionRuntime.execute(server, effects, run.rules) { results ->
+                run.transition(DirectorFrame(0, effectResults = results))
+            }
             if (run.finished) stop(server, id)
         }
     }

@@ -678,8 +678,13 @@ object PillagerCampaignsGameTests {
                 ?: error("Open connected fixture did not obtain its shared proof")
             fun packet(index: Int) = DirectorEffect("shared-proof-packet-$index", EffectKind.MATERIALIZE,
                 id, invasionId, EncounterKind.ASSAULT, 0, anchor, members.drop(index * 6).take(6))
+            // This fixture executes both packets synchronously to test witness reuse, not tick pacing.
+            val limits = InvasionRoster.runtimeSpec().rules.let { rules -> rules.copy(
+                maximumSpawnsPerTick = maxOf(12, rules.maximumSpawnsPerTick),
+                maximumSpawnsPerSecond = maxOf(12, rules.maximumSpawnsPerSecond),
+            ) }
             repeat(2) { index ->
-                helper.assertTrue(InvasionRuntime.execute(server, listOf(packet(index))).single().successful,
+                helper.assertTrue(InvasionRuntime.execute(server, listOf(packet(index)), limits).single().successful,
                     "Packet $index must materialize without submitting another route search")
                 val live = InvasionRuntime.liveMembers(server, invasionId)
                 helper.assertTrue(live.size == 6 && live.all { it.target === player && it.navigation.path == null },
@@ -1091,7 +1096,7 @@ object PillagerCampaignsGameTests {
         val attackers = InvasionRuntime.liveMembers(helper.level.server, invasionId)
         helper.assertTrue(attackers.isNotEmpty() && attackers.all { it.target === target },
             "The rate-limited authored assault packet must spawn targeting the Survival player; " +
-                "attackerCount=${attackers.size}, rateCounter=${InvasionRuntime.spawnsLastSecond(helper.level.server.overworld().gameTime)}, " +
+                "attackerCount=${attackers.size}, rateCounter=${InvasionRuntime.spawnsLastSecond(helper.level.server)}, " +
                 "actualTargetUUIDs=${attackers.map { it.target?.uuid }}, expectedTargetUUID=${target.uuid}")
         PillagerCampaignsMod.LOGGER.info(
             "Lethality attacker loadout: {}",

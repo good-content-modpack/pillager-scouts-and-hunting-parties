@@ -15,10 +15,11 @@ data class RegionalPresence(val cells: MutableMap<String, PresenceCell> = linked
         sequence++
         val key = key(position.dimension, Math.floorDiv(position.x, GRID), Math.floorDiv(position.z, GRID))
         if (key !in cells && cells.size >= MAX_CELLS) {
-            // Preserve meaningful/established history over transient exploration. At most one
-            // eviction/scan per newly occupied cell, never a scan per influenced regional cell.
-            val weakest = cells.entries.minWith(compareBy<Map.Entry<String, PresenceCell>> { it.value.ticks }
-                .thenBy { it.value.touched })
+            // Keep a bounded recent working set so crossing a new cell boundary cannot
+            // perpetually erase the last tick. Among older cells preserve established history.
+            val recentThreshold = sequence - RECENT_CELL_TOUCHES
+            val weakest = cells.entries.minWith(compareBy<Map.Entry<String, PresenceCell>> { it.value.touched >= recentThreshold }
+                .thenBy { it.value.ticks }.thenBy { it.value.touched })
             cells.remove(weakest.key)
         }
         // Admit the new occupied cell after eviction, so a full ledger cannot permanently
@@ -45,6 +46,7 @@ data class RegionalPresence(val cells: MutableMap<String, PresenceCell> = linked
         const val REQUIRED_TICKS = 36_000L
         const val MAX_CELLS = 1_024
         const val GRID = 32
+        private const val RECENT_CELL_TOUCHES = 16L
         private fun key(dimension: String, x: Int, z: Int) = "$dimension|$x|$z"
         fun influence(distance: Double): Double {
             if (distance <= 128) return 1.0

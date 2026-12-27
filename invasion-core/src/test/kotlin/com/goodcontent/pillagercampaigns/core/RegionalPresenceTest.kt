@@ -47,6 +47,20 @@ class RegionalPresenceTest {
         assertTrue(restored.familiar(home))
     }
 
+    @Test fun `alternating newly settled cells both grow despite saturated historical ledger`() {
+        val presence = RegionalPresence()
+        repeat(1_800) { presence.record(home, 20) }
+        for (cell in 1 until RegionalPresence.MAX_CELLS) repeat(5) {
+            presence.record(home.copy(x = cell * 1024), 20)
+        }
+        val border = home.copy(x = 4_000_000)
+        repeat(1_800) { n -> presence.record(border.copy(x = border.x + (n % 2) * RegionalPresence.GRID), 20) }
+        assertEquals(RegionalPresence.MAX_CELLS, presence.cells.size)
+        assertEquals(36_000.0, presence.accumulatedTicks(border))
+        assertTrue(presence.familiar(border))
+        assertTrue(presence.familiar(home))
+    }
+
     @Test fun `falloff is smooth continuous and queries have no cell boundary jumps`() {
         assertEquals(1.0, RegionalPresence.influence(128.0))
         assertEquals(0.0, RegionalPresence.influence(256.0))

@@ -112,6 +112,8 @@ class VirtualReachability(
 
     fun allowsWalk(from: Point, to: Point): Boolean = allowsGeometry(from, to) && step(from, to) == Check.YES
 
+    fun allowsRoundTrip(from: Point, to: Point): Boolean = allowsWalk(from, to) && allowsWalk(to, from)
+
     private fun allowsGeometry(from: Point, to: Point) =
         abs(from.x - to.x) + abs(from.z - to.z) == 1 && to.y - from.y in -2..1
 

@@ -54,8 +54,9 @@ public final class PlaytestLog {
     private final String focusDimension, focusSubject, focusPos;
     private final boolean validFocus;
     private final Map<String, Long> reasons = new LinkedHashMap<>();
+    private final Map<String, Long> correlation = new LinkedHashMap<>(16, 0.75F, true);
     private double tokens = 20;
-    private long refill, windowStart, attempted, emitted, suppressed, overflow;
+    private long refill, windowStart, attempted, emitted, suppressed, failed, overflow, nextCorrelation;
     private long traceStart;
     private int traceRecords;
     private boolean traceStarted, traceNotice, announced;
@@ -94,17 +95,30 @@ public final class PlaytestLog {
                 && commit.matches("(?:[a-f0-9]{40}|[a-f0-9]{64})") ? commit : "UNKNOWN";
         } catch (IOException | RuntimeException unavailable) { return "UNKNOWN"; }
     }
-    public boolean enabled(String category) { return sink.enabled(category, "DEBUG"); }
+    private boolean sinkEnabled(String category, String level) {
+        try { return sink.enabled(category, level); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+    private boolean write(String category, String level, String message) {
+        try { sink.write(category, level, message); return true; }
+        catch (RuntimeException unavailable) { return false; }
+    }
+    synchronized String correlationToken(String scope, String id) {
+        long token = correlation.computeIfAbsent(scope + '\0' + id, ignored -> ++nextCorrelation);
+        if (correlation.size() > 256) correlation.remove(correlation.keySet().iterator().next());
+        return scope + '-' + token;
+    }
+    public boolean enabled(String category) { return sinkEnabled(category, "DEBUG"); }
     public synchronized boolean traceEnabled(String category) {
-        if (!sink.enabled(category, "TRACE")) return false;
+        if (!sinkEnabled(category, "TRACE")) return false;
         if (!validFocus && !traceNotice) {
             traceNotice = true;
-            sink.write("status", "INFO", bounded(base("logging.trace", Context.common(), "disabled", "focus_required")));
+            write("status", "INFO", bounded(base("logging.trace", Context.common(), "disabled", "focus_required")));
         }
         if (validFocus && traceStarted && (clock.getAsLong() - traceStart >= TRACE_WINDOW || traceRecords >= 1000)) {
             if (!traceNotice) {
                 traceNotice = true;
-                sink.write("status", "INFO", bounded(base("logging.trace", Context.common(), "disabled", "trace_expired")));
+                write("status", "INFO", bounded(base("logging.trace", Context.common(), "disabled", "trace_expired")));
             }
             return false;
         }
@@ -112,10 +126,10 @@ public final class PlaytestLog {
     }
     public void status(String side) { status(side, "unknown", "unknown", () -> ""); }
     public synchronized void status(String side, String version, String source, Supplier<String> fields) {
-        if (announced || !sink.enabled("status", "INFO")) return;
+        if (announced || !sinkEnabled("status", "INFO")) return;
         announced = true;
         String mode = enabled("status") ? "debug" : "normal";
-        sink.write("status", "INFO", bounded(base("logging.status", new Context(side, "", -1, "", ""), "ready", "initialized")
+        write("status", "INFO", bounded(base("logging.status", new Context(side, "", -1, "", ""), "ready", "initialized")
             + fields("mode", mode, "version", version, "source", source, "detail_per_minute", 120, "burst", 20,
                 "max_keys", 256, "max_record", MAX_RECORD, "summary_seconds", 30, "trace_focus", validFocus)
             + safeFields(fields)));
@@ -132,14 +146,14 @@ public final class PlaytestLog {
     }
     private synchronized void record(String category, String event, Context context, String result, String reason, Supplier<String> fields, boolean trace) {
         String level = trace ? "TRACE" : "DEBUG";
-        if (!sink.enabled(category, level)) return;
+        if (!sinkEnabled(category, level)) return;
         long now = clock.getAsLong();
         if (now - windowStart >= WINDOW) flush(context.side(), now);
         if (trace) {
             if (!validFocus) {
                 if (!traceNotice) {
                     traceNotice = true;
-                    sink.write("status", "INFO", bounded(base("logging.trace", context, "disabled", "focus_required")));
+                    write("status", "INFO", bounded(base("logging.trace", context, "disabled", "focus_required")));
                 }
                 return;
             }
@@ -149,7 +163,7 @@ public final class PlaytestLog {
             if (now - traceStart >= TRACE_WINDOW || traceRecords >= 1000) {
                 if (!traceNotice) {
                     traceNotice = true;
-                    sink.write("status", "INFO", bounded(base("logging.trace", context, "disabled", "trace_expired")));
+                    write("status", "INFO", bounded(base("logging.trace", context, "disabled", "trace_expired")));
                 }
                 return;
             }
@@ -164,9 +178,10 @@ public final class PlaytestLog {
         refill = now;
         if (tokens < 1) { suppressed++; return; }
         tokens -= 1;
-        emitted++;
-        if (trace) traceRecords++;
-        sink.write(category, level, bounded(base(event, context, result, reason) + safeFields(fields)));
+        if (write(category, level, bounded(base(event, context, result, reason) + safeFields(fields)))) {
+            emitted++;
+            if (trace) traceRecords++;
+        } else failed++;
     }
     /** Call on an existing tick/event boundary; does no world work and never reads native state. */
     public synchronized void summary(String side) {
@@ -174,23 +189,24 @@ public final class PlaytestLog {
         if (now - windowStart >= WINDOW) flush(side, now);
     }
     private void flush(String side, long now) {
-        if (attempted > 0 && sink.enabled("summary", "DEBUG")) {
+        if (attempted > 0 && sinkEnabled("summary", "DEBUG")) {
             StringBuilder detail = new StringBuilder(fields("attempted", attempted, "emitted", emitted,
-                "suppressed", suppressed, "overflow", overflow, "keys", reasons.size()));
+                "suppressed", suppressed, "failed", failed, "overflow", overflow, "keys", reasons.size()));
             int shown = 0; long other = 0;
             for (Map.Entry<String, Long> entry : reasons.entrySet()) {
                 if (shown++ < 8) detail.append(fields("count." + entry.getKey(), entry.getValue()));
                 else other += entry.getValue();
             }
             detail.append(fields("other_reasons", other));
-            sink.write("summary", "DEBUG", bounded(base("logging.summary", new Context(side, "", -1, "", ""), "observed", "window") + detail));
+            write("summary", "DEBUG", bounded(base("logging.summary", new Context(side, "", -1, "", ""), "observed", "window") + detail));
         }
-        attempted = emitted = suppressed = overflow = 0;
+        attempted = emitted = suppressed = failed = overflow = 0;
         reasons.clear(); windowStart = now;
     }
     /** Clear transient keys on teardown; the once-per-process focused TRACE does not rearm. */
     public synchronized void reset(String side) {
         flush(side, clock.getAsLong());
+        correlation.clear();
         // Teardown clears keys, not the process-wide rate allowance or TRACE lifetime.
     }
     public synchronized int aggregationKeys() { return reasons.size(); }

@@ -28,9 +28,10 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
 
     fun tick(target: LivingEntity) {
         val level = mob.level() as? ServerLevel ?: return
-        if (!target.isAlive || target.level() !== level) return
+        if (!CampaignTargetPolicy.eligible(mob, target)) return
         val now = level.gameTime
         if (targetId != target.uuid) {
+            if (targetId != null) mob.navigation.stop()
             reset()
             targetId = target.uuid
             nextAttempt = now + Math.floorMod(mob.id, 10)
@@ -42,7 +43,7 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
         // Never let the native pathfinder construct a chunk cache across an unloaded boundary.
         // Block-position createPath uses a mob-centred searchRange + 8 region. Shrink
         // the search near the loaded edge rather than requiring a full FOLLOW_RANGE halo.
-        if (mob.distanceToSqr(target) > 96.0 * 96.0) return
+        if (mob.distanceToSqr(target) > MAX_TARGET_DISTANCE_SQUARED) return
         // Hunting is not target acquisition: short native FOLLOW_RANGE values must
         // not prevent an already-assigned hunter from seeing a loaded detour.
         val searchRange = listOf(32, 24, 16, 8, 4).firstOrNull { candidateRange ->
@@ -102,6 +103,7 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
     }
 
     companion object {
+        const val MAX_TARGET_DISTANCE_SQUARED = 96.0 * 96.0
         private data class Budget(var tick: Long, var queries: Int)
         private val budgets = WeakHashMap<ServerLevel, Budget>()
         private fun budget(level: ServerLevel, now: Long): Boolean {

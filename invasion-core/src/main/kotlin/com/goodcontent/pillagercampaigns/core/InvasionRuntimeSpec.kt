@@ -23,7 +23,8 @@ data class InvasionRuntimeSpec(
         require(revision == computedRevision())
         require(recruits.isNotEmpty() && recruits.map(RecruitSpec::entityId).distinct().size == recruits.size)
         require(recruits.all { it.entityId.contains(':') && it.cost > 0 && it.unlockIntensity in 0..rules.maximumIntensity && it.weight > 0 && it.maximumPerSquad > 0 })
-        require(recruits.any { !it.optional && it.unlockIntensity == 0 && it.role in setOf(RecruitRole.LINE, RecruitRole.RANGED) })
+        require(recruits.sumOf { it.weight.toLong() } <= Int.MAX_VALUE) { "recruit weight total exceeds Int.MAX_VALUE" }
+        require(RosterPlanner.hasRequiredOpeningRecruit(recruits)) { "an affordable required tier-zero opening recruit is needed" }
     }
 
     companion object {

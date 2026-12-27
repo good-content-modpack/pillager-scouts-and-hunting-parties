@@ -19,6 +19,14 @@ class InvasionRuntimeTargetPolicyTest {
 
     @Test fun `live target in another dimension is suspended`() {
         assertFalse(CampaignTargetPolicy.mayPursue(CampaignTargetAvailability.DIFFERENT_LEVEL))
+        assertFalse(CampaignTargetPolicy.mayPursue(CampaignTargetAvailability.INELIGIBLE_MODE))
+    }
+
+    @Test fun `scout declines an ally or unattackable entity even when alive in the same level`() {
+        assertFalse(CampaignTargetPolicy.mayRetaliate(eligible = true, attackable = true, allied = true))
+        assertFalse(CampaignTargetPolicy.mayRetaliate(eligible = true, attackable = false, allied = false))
+        assertFalse(CampaignTargetPolicy.mayRetaliate(eligible = false, attackable = true, allied = false))
+        assertTrue(CampaignTargetPolicy.mayRetaliate(eligible = true, attackable = true, allied = false))
     }
 
     @Test fun `scout retaliation lasts exactly two hundred ticks from the latest hit`() {

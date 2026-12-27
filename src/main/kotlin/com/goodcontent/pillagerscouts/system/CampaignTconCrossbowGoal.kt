@@ -15,7 +15,7 @@ import kotlin.math.sqrt
 internal class CampaignTconCrossbowGoal(private val pillager: Pillager) : Goal() {
     private val navigation = CampaignHuntNavigation(pillager)
     private var visibleTicks = 0
-    private var shotTicks = 0
+    private var nextShotTick = Long.MIN_VALUE
     private var targetId: java.util.UUID? = null
 
     init {
@@ -28,14 +28,14 @@ internal class CampaignTconCrossbowGoal(private val pillager: Pillager) : Goal()
 
     private fun valid(): Boolean =
         InvasionRuntime.invasionId(pillager) != null &&
-            pillager.target?.let { it.isAlive && it.level() === pillager.level() } == true &&
+            pillager.target?.let { CampaignTargetPolicy.eligible(pillager, it) &&
+                pillager.distanceToSqr(it) <= CampaignHuntNavigation.MAX_TARGET_DISTANCE_SQUARED } == true &&
             pillager.mainHandItem.item is ModifiableCrossbowItem
 
     override fun start() {
         navigation.reset()
         visibleTicks = 0
         targetId = null
-        shotTicks = 0
         pillager.isAggressive = true
     }
 
@@ -50,15 +50,22 @@ internal class CampaignTconCrossbowGoal(private val pillager: Pillager) : Goal()
     override fun requiresUpdateEveryTick(): Boolean = true
 
     override fun tick() {
+        if (!valid()) {
+            pillager.navigation.stop()
+            navigation.reset()
+            visibleTicks = 0
+            return
+        }
         val target = pillager.target ?: return
         if (targetId != target.uuid) {
+            pillager.navigation.stop()
             targetId = target.uuid
             visibleTicks = 0
             navigation.reset()
         }
-        val visible = pillager.sensing.hasLineOfSight(target)
-        visibleTicks = if (visible) (visibleTicks + 1).coerceAtMost(5) else 0
         val distanceSquared = pillager.distanceToSqr(target)
+        val visible = distanceSquared <= 16.0 * 16.0 && pillager.sensing.hasLineOfSight(target)
+        visibleTicks = if (visible) (visibleTicks + 1).coerceAtMost(5) else 0
         pillager.lookControl.setLookAt(target, 30f, 30f)
 
         if (visibleTicks < 5 || distanceSquared > 16.0 * 16.0) {
@@ -66,12 +73,12 @@ internal class CampaignTconCrossbowGoal(private val pillager: Pillager) : Goal()
         } else {
             pillager.navigation.stop()
             navigation.reset()
-            if (--shotTicks <= 0) {
+            if (pillager.level().gameTime >= nextShotTick) {
                 aimAt(target.eyeY - pillager.eyeY, target.x - pillager.x, target.z - pillager.z)
                 val arrow = ItemStack(Items.ARROW).save(CompoundTag())
                 ModifiableCrossbowItem.fireCrossbow(ToolStack.from(pillager.mainHandItem), pillager,
                     false, net.minecraft.world.InteractionHand.MAIN_HAND, arrow)
-                shotTicks = 40
+                nextShotTick = pillager.level().gameTime + 40
             }
         }
     }

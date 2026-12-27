@@ -17,6 +17,17 @@ class CampaignTconLoadoutPolicyTest {
         assertNotEquals(pillager?.style, vindicator?.style)
     }
 
+    @Test fun `unneeded or malformed optional builds do not change native loadout`() {
+        val errors = mutableListOf<Throwable>()
+        assertNull(optionalCampaignWeapon<String>({ null }, errors::add))
+        assertEquals(0, errors.size)
+        assertNull(optionalCampaignWeapon<String>({ error("invalid material combination") }, errors::add))
+        assertNull(optionalCampaignWeapon<String>({ throw NoSuchMethodError("optional API version") }, errors::add))
+        assertEquals(2, errors.size)
+        assertEquals("built weapon", optionalCampaignWeapon({ "built weapon" }, errors::add))
+        assertEquals(2, errors.size)
+    }
+
     @Test fun `only configured campaign archetypes receive bounded-drop loadouts`() {
         for (entityId in listOf("minecraft:pillager", "minecraft:vindicator")) {
             assertEquals(0.0f, CampaignTconLoadoutPolicy.forEntity(entityId)?.equipmentDropChance)

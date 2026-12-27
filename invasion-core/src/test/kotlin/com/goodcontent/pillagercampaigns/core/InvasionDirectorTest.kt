@@ -95,8 +95,11 @@ class InvasionDirectorTest {
             "An assault with no known route must not warn and then stall indefinitely")
         val arrived = engine.transition(playerFrame(19, routes = fixtureRoutes(engine)))
         assertTrue(arrived.effects.any { it.kind == EffectKind.WARN })
-        assertTrue(arrived.effects.any { it.kind == EffectKind.MATERIALIZE && it.announceWave })
+        assertTrue(arrived.effects.none { it.kind == EffectKind.MATERIALIZE })
         acknowledge(engine, arrived)
+        val first = engine.transition(playerFrame(rules.assaultWarningSurfaceTicks))
+        assertTrue(first.effects.any { it.kind == EffectKind.MATERIALIZE && it.announceWave })
+        acknowledge(engine, first)
         drainWave(engine)
         var invasion = track(engine).invasion!!
         assertEquals(0, invasion.currentWave)
@@ -217,7 +220,10 @@ class InvasionDirectorTest {
             DirectorCommand.Force("player", EncounterKind.ASSAULT, intensity = 5),
         )))
         engine.transition(playerFrame(0))
-        val first = engine.transition(playerFrame(20, routes = fixtureRoutes(engine)))
+        val warning = engine.transition(playerFrame(20, routes = fixtureRoutes(engine)))
+        assertEquals(EffectKind.WARN, warning.effects.single().kind)
+        acknowledge(engine, warning)
+        val first = engine.transition(playerFrame(rules.assaultWarningSurfaceTicks))
         val firstPacket = first.effects.single { it.kind == EffectKind.MATERIALIZE }
         assertNotNull(firstPacket.anchor)
         assertNull(track(engine).invasion!!.validatedAnchor)
@@ -252,8 +258,8 @@ class InvasionDirectorTest {
         val engine = InvasionDirector.create(6, fixedSpec())
         engine.transition(DirectorFrame(0, commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
         acknowledge(engine, engine.transition(playerFrame(0)))
-        engine.transition(playerFrame(20, routes = fixtureRoutes(engine)))
-        engine.transition(playerFrame(0, routes = fixtureRoutes(engine)))
+        acknowledge(engine, engine.transition(playerFrame(20, routes = fixtureRoutes(engine))))
+        engine.transition(playerFrame(rules.assaultWarningSurfaceTicks))
         assertTrue(engine.snapshot().pendingEffects.values.any { it.kind == EffectKind.MATERIALIZE })
         val injured = engine.transition(DirectorFrame(0, players = listOf(observation("player", low = true))))
         assertTrue(injured.effects.none { it.kind == EffectKind.RETIRE })
@@ -274,6 +280,7 @@ class InvasionDirectorTest {
         val players = listOf(observation("player"), observation("second", 5))
         engine.transition(DirectorFrame(0, players, commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
         acknowledge(engine, engine.transition(DirectorFrame(20, players, strategicRoutes = fixtureRoutes(engine))))
+        acknowledge(engine, engine.transition(DirectorFrame(rules.assaultWarningSurfaceTicks, players)))
         val active = track(engine).invasion!!
         assertEquals(InvasionPhase.ACTIVE, active.phase)
         assertTrue("second" in active.participantPlayerIds)
@@ -296,7 +303,8 @@ class InvasionDirectorTest {
             DirectorCommand.Force("player", EncounterKind.ASSAULT),
         )))
         engine.transition(playerFrame(0))
-        val arrival = engine.transition(playerFrame(20, routes = fixtureRoutes(engine)))
+        acknowledge(engine, engine.transition(playerFrame(20, routes = fixtureRoutes(engine))))
+        val arrival = engine.transition(playerFrame(rules.assaultWarningSurfaceTicks))
         assertTrue(arrival.effects.any { it.kind == EffectKind.MATERIALIZE })
         acknowledge(engine, arrival)
 
@@ -321,6 +329,19 @@ class InvasionDirectorTest {
         assertEquals(0L, resumed.targetUnavailableTicks)
         assertEquals(activeTicks + 1, resumed.activeTicks)
         assertEquals(InvasionPhase.ACTIVE, resumed.phase)
+    }
+
+    @Test fun `packet scatter may not admit a one-way drop even on otherwise valid terrain`() {
+        val anchor = Point(0, 3, 0)
+        val pit = Point(1, 1, 0)
+        val step = Point(2, 2, 0)
+        val floors = setOf(anchor.offset(dy = -1), pit.offset(dy = -1), step.offset(dy = -1))
+        val reachability = VirtualReachability(anchor, Bounds(0..2, 0..5, 0..0), { false }, { 0 }, 1, terrain = { point ->
+            if (point in floors) Cell.SUPPORT else Cell.CLEAR
+        })
+        assertTrue(reachability.allowsWalk(anchor, pit))
+        assertFalse(reachability.allowsRoundTrip(anchor, pit))
+        assertTrue(reachability.allowsRoundTrip(pit, step))
     }
 
     @Test fun `a partial or missing route cannot offer a spawn on the near side`() {

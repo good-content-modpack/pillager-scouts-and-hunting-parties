@@ -2,7 +2,9 @@ package com.goodcontent.pillagerscouts.system
 
 import net.minecraft.world.entity.Mob
 import net.minecraft.world.entity.ai.goal.Goal
+import net.minecraft.world.entity.monster.Pillager
 import net.minecraft.world.entity.monster.RangedAttackMob
+import net.minecraft.world.item.Items
 import net.minecraft.world.entity.monster.SpellcasterIllager
 import java.util.EnumSet
 
@@ -13,17 +15,22 @@ internal class CampaignHuntGoal(private val mob: Mob) : Goal() {
     private val hasTconstruct = net.minecraftforge.fml.ModList.get().isLoaded("tconstruct")
     private var until = 0L
     private var cooldown = 0L
+    private var ownedTarget: java.util.UUID? = null
 
     init { flags = EnumSet.of(Flag.MOVE) }
 
     private fun needsHunt(): Boolean {
         val target = mob.target ?: return false
-        if (!target.isAlive || target.level() !== mob.level() || InvasionRuntime.invasionId(mob) == null) return false
+        if (!CampaignTargetPolicy.eligible(mob, target) || InvasionRuntime.invasionId(mob) == null ||
+            mob.distanceToSqr(target) > CampaignHuntNavigation.MAX_TARGET_DISTANCE_SQUARED) return false
         if (mob.isUsingItem || (mob is SpellcasterIllager && mob.isCastingSpell)) return false
         val visible = mob.sensing.hasLineOfSight(target)
         if (visible && recentlyAttacked(mob)) return false
-        val reachSquared = if (mob is RangedAttackMob) 256.0
-            else (mob.bbWidth * 2.0) * (mob.bbWidth * 2.0) + target.bbWidth
+        val reachSquared = when {
+            mob is Pillager && mob.mainHandItem.`is`(Items.CROSSBOW) -> 64.0 // Native RangedCrossbowAttackGoal uses 8 blocks.
+            mob is RangedAttackMob -> 256.0
+            else -> (mob.bbWidth * 2.0) * (mob.bbWidth * 2.0) + target.bbWidth
+        }
         return !visible || mob.distanceToSqr(target) > reachSquared
     }
 
@@ -40,19 +47,28 @@ internal class CampaignHuntGoal(private val mob: Mob) : Goal() {
 
     override fun start() {
         until = mob.level().gameTime + 100L
+        ownedTarget = mob.target?.uuid
         mob.navigation.stop()
     }
 
-    override fun canContinueToUse(): Boolean = mob.level().gameTime < until && needsHunt()
+    override fun canContinueToUse(): Boolean = mob.target?.uuid == ownedTarget && mob.level().gameTime < until && needsHunt()
     override fun requiresUpdateEveryTick(): Boolean = true
-    override fun tick() { mob.target?.let(navigation::tick) }
+    override fun tick() {
+        val target = mob.target
+        if (target == null || target.uuid != ownedTarget || !CampaignTargetPolicy.eligible(mob, target)
+            || mob.distanceToSqr(target) > CampaignHuntNavigation.MAX_TARGET_DISTANCE_SQUARED) {
+            mob.navigation.stop()
+            navigation.reset()
+        } else navigation.tick(target)
+    }
     override fun stop() {
         // Yield MOVE ownership without throwing away a useful route. Native combat
         // may replace/stop it immediately; an idle native goal must not cause a pause.
-        if (!needsHunt()) {
+        if (mob.target?.uuid != ownedTarget || !needsHunt()) {
             mob.navigation.stop()
             navigation.reset()
         }
+        ownedTarget = null
         progress.reset()
         cooldown = mob.level().gameTime + 40L
     }
