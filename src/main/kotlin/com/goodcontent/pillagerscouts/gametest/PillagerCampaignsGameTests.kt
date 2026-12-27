@@ -4,6 +4,7 @@ import com.goodcontent.pillagerscouts.PillagerCampaignsMod
 import com.goodcontent.pillagerscouts.CampaignDebug
 import com.goodcontent.pillagerscouts.PillagerCampaignsEvents
 import com.goodcontent.pillagerscouts.core.*
+import com.goodcontent.pillagerscouts.system.CampaignCommitBudget
 import com.goodcontent.pillagerscouts.system.InjuryCompat
 import com.goodcontent.pillagerscouts.system.InvasionRoster
 import com.goodcontent.pillagerscouts.system.InvasionRuntime
@@ -203,7 +204,9 @@ object PillagerCampaignsGameTests {
             EntityType.ZOMBIE.create(helper.level)!!.also { attacker ->
                 attacker.moveTo(base.x + 23.5, base.y.toDouble(), base.z + z)
                 attacker.isNoAi = true
-                attacker.isInvulnerable = true
+                // Invulnerable actors fail Mob.canAttack; keep real attackers alive without excluding them.
+                attacker.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH)!!.baseValue = 500.0
+                attacker.health = attacker.maxHealth
                 helper.assertTrue(helper.level.addFreshEntity(attacker), "Each lane's original zombie attacker must enter the level")
             }
         }
@@ -619,7 +622,10 @@ object PillagerCampaignsGameTests {
         val anchor = base.offset(3, 0, 7)
         helper.assertTrue(LoadedSpawnChecks.loadedRectangle(helper.level, anchor, fake.blockPosition()),
             "The complete bounded navigation region must already be loaded before EVENT materialization")
-        InvasionRoster.runtimeSpec().recruits.forEachIndexed { index, recruit ->
+        val recruits = InvasionRoster.runtimeSpec().recruits
+        var index = 0
+        helper.onEachTick {
+            val recruit = recruits[index]
             val invasionId = "catalogue-test-$index"
             val memberId = "wave:1:member:${index + 1}"
             val effect = DirectorEffect(
@@ -641,17 +647,26 @@ object PillagerCampaignsGameTests {
             InvasionRuntime.retire(helper.level.server, invasionId)
             helper.assertTrue(InvasionRuntime.liveMembers(helper.level.server, invasionId).isEmpty(),
                 "${recruit.entityId} must be cleaned after its catalogue probe")
+            if (++index == recruits.size) helper.succeed()
         }
-        helper.succeed()
     }
 
     @JvmStatic
     @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena", batch = "campaign_singlepath", timeoutTicks = 100)
     fun laterPacketsReuseTheSharedRouteButRecheckItAtInsertion(helper: GameTestHelper) {
         val level = helper.level
-        val server = level.server
         val base = helper.absolutePos(BlockPos(1, 2, 1))
         buildSurface(helper, base)
+        helper.startSequence().thenWaitUntil {
+            val packet = LoadedSpawnChecks.memberPositions(level, base.offset(3, 0, 7), 6)
+            helper.assertTrue(packet.size == 6 && packet.all(level::isPositionEntityTicking),
+                "Shared route requires a ticking six-member insertion area")
+        }.thenExecute { checkSharedRoute(helper, base) }.thenSucceed()
+    }
+
+    private fun checkSharedRoute(helper: GameTestHelper, base: BlockPos) {
+        val level = helper.level
+        val server = level.server
         val player = ServerPlayer(server, level,
             GameProfile(UUID.nameUUIDFromBytes("campaign-test-shared-route".toByteArray()), "shared_route"))
         val connection = Connection(PacketFlow.SERVERBOUND)
@@ -707,7 +722,6 @@ object PillagerCampaignsGameTests {
             server.playerList.remove(player)
             channel.finishAndReleaseAll()
         }
-        helper.succeed()
     }
 
     @JvmStatic
@@ -983,6 +997,9 @@ object PillagerCampaignsGameTests {
             }
         }
 
+        // This accelerated director runs many virtual ticks in one native tick. Charge
+        // every packet against a single rolling budget on that same director clock.
+        val commits = CampaignCommitBudget()
         var iterations = 0
         while (completed.size < expectedCycles && iterations++ < 2_000) {
             val before = director.snapshot().tracks[playerId]?.invasion
@@ -1007,16 +1024,18 @@ object PillagerCampaignsGameTests {
                 players = listOf(player),
                 strategicRoutes = route,
                 memberDefeats = defeated,
+                secondSpawnCount = commits.recent(iterations.toLong()),
                 liveCampaignMobs = InvasionRuntime.liveCampaignPopulation(helper.level.server),
             ))
             record(transition)
             val results = transition.effects.map { effect ->
                 val successful = when (effect.kind) {
                     EffectKind.WARN -> true
-                    EffectKind.MATERIALIZE -> materializeFixture(helper, fake, effect)
+                    EffectKind.MATERIALIZE -> materializeFixture(helper, fake, effect, commits, iterations.toLong(),
+                        requireNotNull(director.snapshot().tracks[playerId]?.invasion))
                     EffectKind.RETIRE -> InvasionRuntime.retire(helper.level.server, effect.invasionId)
                 }
-                helper.assertTrue(successful, "${effect.kind} failed for repeated campaign ${effect.invasionId}")
+                helper.assertTrue(successful, "${effect.kind} failed for repeated campaign ${effect.invasionId} at $iterations, wave=${effect.waveIndex}, members=${effect.members.size}, recent=${commits.recent(iterations.toLong())}")
                 if (effect.kind == EffectKind.MATERIALIZE) {
                     val waves = materializedByWave.getOrPut(effect.invasionId) { linkedMapOf() }
                     waves[effect.waveIndex] = waves.getOrDefault(effect.waveIndex, 0) + effect.members.size
@@ -1173,20 +1192,26 @@ object PillagerCampaignsGameTests {
         terrain.beginSlice()
         helper.assertTrue(terrain.cell(sample) == VirtualReachability.Cell.SUPPORT && terrain.savedReads == 0,
             "The same live coordinate must see the edit without reading disk")
+        // Flush the fixture edit before losing resident access: getChunkNow can go
+        // null before the unload queue has submitted the changed palette to region IO.
+        level.chunkSource.save(true)
         level.chunkSource.removeRegionTicket(TicketType.UNKNOWN, chunk, 2, chunk)
-        helper.runAfterDelay(200) {
-            val saved = VirtualCampaignTerrain(level, 1)
-            fun checkSaved() {
+        // GameTest ticks can outrun asynchronous region IO. Start the bounded read as
+        // soon as the ticket actually expires, without spending 200 ticks asleep.
+        val saved = VirtualCampaignTerrain(level, 1)
+        var unloaded = false
+        helper.onEachTick {
+            if (!unloaded) unloaded = level.chunkSource.getChunkNow(chunk.x, chunk.z) == null
+            if (unloaded) {
                 helper.assertTrue(level.chunkSource.getChunkNow(chunk.x, chunk.z) == null,
                     "Reading the edited chunk must not reload it")
                 saved.beginSlice()
                 val cell = saved.cell(sample)
-                if (cell == VirtualReachability.Cell.PENDING) { helper.runAfterDelay(1, ::checkSaved); return }
+                if (cell == VirtualReachability.Cell.PENDING) return@onEachTick
                 helper.assertTrue(cell == VirtualReachability.Cell.SUPPORT && saved.liveReads == 0 && saved.savedReads == 1,
                     "The 3D navigator must read the actual edit from the saved palette")
                 helper.succeed()
             }
-            checkSaved()
         }
     }
 
@@ -1194,6 +1219,9 @@ object PillagerCampaignsGameTests {
         helper: GameTestHelper,
         player: ServerPlayer,
         effect: DirectorEffect,
+        commits: CampaignCommitBudget? = null,
+        tick: Long = helper.level.gameTime,
+        scheduled: InvasionState? = null,
     ): Boolean {
         // Direct insertion fixtures use short, resident 3D routes. The production path is
         // exercised separately with registered players and real departure-to-target proofs.
@@ -1203,13 +1231,23 @@ object PillagerCampaignsGameTests {
         // fixtures must likewise publish an active encounter, not rely on removed join ghosts.
         val data = PillagerWorldData.get(helper.level.server)
         val snapshot = data.snapshot()
-        snapshot.tracks.getOrPut(effect.playerId) { PlayerPressureTrack(effect.playerId) }.invasion = InvasionState(
-            effect.invasionId, effect.encounterKind, effect.playerId, listOf(effect.playerId), 0,
-            listOf(WavePlan(effect.waveIndex, effect.members.sumOf { it.cost }, effect.members)),
-            phase = InvasionPhase.ACTIVE,
-        )
+        // Persist the real scheduled waves. A direct catalogue probe of wave one also
+        // needs a completed wave zero, or native save/reload correctly quarantines it.
+        snapshot.tracks.getOrPut(effect.playerId) { PlayerPressureTrack(effect.playerId) }.invasion = scheduled ?: run {
+            require(effect.waveIndex in 0..1)
+            val waves = buildList {
+                if (effect.waveIndex == 1) add(WavePlan(0, 2,
+                    listOf(MemberPlan("catalogue-prior", "minecraft:pillager", 2, 0)), 1, 1))
+                add(WavePlan(effect.waveIndex, effect.members.sumOf { it.cost }, effect.members))
+            }
+            InvasionState(effect.invasionId, effect.encounterKind, effect.playerId, listOf(effect.playerId), 0,
+                waves, currentWave = effect.waveIndex, phase = InvasionPhase.ACTIVE).also {
+                if (effect.waveIndex == 1) it.defeatedMemberIds.add("catalogue-prior")
+            }
+        }
         data.restoreSnapshot(snapshot, InvasionRoster.runtimeSpec())
-        val successful = InvasionRuntime.materializeAgainst(helper.level, player, effect)
+        val successful = if (commits == null) InvasionRuntime.materializeAgainst(helper.level, player, effect)
+            else InvasionRuntime.materializeAgainst(helper.level, player, effect, commits, tick)
         if (successful) InvasionRuntime.liveMembers(helper.level.server, effect.invasionId).forEach { mob ->
             helper.assertTrue(!mob.isRemoved && mob.isAlive && helper.level.getEntity(mob.uuid) === mob,
                 "Successful fixture materialization must produce registered living members, not removed ghosts")

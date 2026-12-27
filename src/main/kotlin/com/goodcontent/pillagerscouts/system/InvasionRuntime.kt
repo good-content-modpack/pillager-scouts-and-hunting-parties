@@ -153,9 +153,11 @@ object InvasionRuntime {
         level: ServerLevel,
         target: ServerPlayer,
         effect: DirectorEffect,
+        commits: CampaignCommitBudget = budget(level.server),
+        tick: Long = level.server.overworld().gameTime,
     ): Boolean {
         val notifications = mutableListOf<() -> Unit>()
-        val result = materialize(level, target, effect, PillagerCampaignsConfig.rules(), notifications)
+        val result = materialize(level, target, effect, PillagerCampaignsConfig.rules(), notifications, commits, tick)
         completeCampaignEffects(emptyList(), notifications, {}, ::notificationFailure)
         return result == true
     }
@@ -164,7 +166,9 @@ object InvasionRuntime {
         target.serverLevel() === level && freshTargetEligible(target, invasionId) && LoadedSpawnChecks.isNearSurface(target)
 
     private fun materialize(level: ServerLevel, target: ServerPlayer, effect: DirectorEffect, rules: InvasionRules,
-                            notifications: MutableList<() -> Unit>): Boolean? {
+                            notifications: MutableList<() -> Unit>,
+                            commits: CampaignCommitBudget = budget(level.server),
+                            tick: Long = level.server.overworld().gameTime): Boolean? {
         val server = level.server
         if (!spawnTargetEligible(level, target, effect.invasionId)) return rejected(level, effect, "target_ineligible")
         val anchor = effect.anchor?.takeIf { it.dimension == level.dimension().location().toString() } ?: return false
@@ -232,7 +236,7 @@ object InvasionRuntime {
             insert = { mob -> level.addFreshEntity(mob) && level.getEntity(mob.uuid) === mob },
             discard = Entity::discard,
         )
-        val packet = when (val admission = budget(server).attempt(server.overworld().gameTime, missing.size,
+        val packet = when (val admission = commits.attempt(tick, missing.size,
             liveCampaignPopulation(server), rules, ::insert)) {
             CampaignAdmission.Wait -> return null
             CampaignAdmission.Oversized -> return rejected(level, effect, "packet_exceeds_current_limits")
