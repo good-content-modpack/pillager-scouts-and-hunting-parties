@@ -77,6 +77,20 @@ class PillagerWorldData private constructor(
     }
     internal fun hasInvasion(id: String): Boolean = engine?.hasInvasion(id) ?:
         restored.tracks.values.any { it.invasion?.invasionId == id }
+    private fun savedInvasion(id: String) = restored.tracks.values.firstNotNullOfOrNull {
+        it.invasion?.takeIf { raid -> raid.invasionId == id }
+    }
+    internal fun invasionSnapshot(id: String) = if (engine != null) engine?.invasionSnapshot(id)
+        else restored.snapshotTracks().values.firstNotNullOfOrNull { it.invasion?.takeIf { raid -> raid.invasionId == id } }
+    internal fun acceptsMaterializedEntity(id: String, memberId: String?, entityId: String): Boolean =
+        engine?.acceptsMaterializedEntity(id, memberId, entityId) ?: (savedInvasion(id)?.acceptsMaterializedEntity(memberId, entityId) == true)
+    internal fun rememberMaterializedEntities(id: String, entities: Map<String, String>): Boolean {
+        if (isQuarantined(id)) return false
+        val accepted = engine?.rememberMaterializedEntities(id, entities)
+            ?: (savedInvasion(id)?.rememberMaterializedEntities(entities) == true)
+        if (accepted) setDirty()
+        return accepted
+    }
     internal fun activeInvasionIdFor(playerId: String): String? = if (engine != null) engine?.activeInvasionIdFor(playerId)
         else restored.invasionFor(playerId)?.invasionId
 
@@ -199,7 +213,8 @@ class PillagerWorldData private constructor(
                                     wave.queuedMembers !in 0..wave.members.size ||
                                     wave.startedActiveTick?.let { it !in 0L..invasion.activeTicks } == true ||
                                     wave.members.any { it.waveIndex != index }
-                            } || invasion.members.map { it.memberId }.toSet().size != invasion.members.size
+                            } || invasion.members.map { it.memberId }.toSet().size != invasion.members.size ||
+                            !invasion.validMaterializedEntityIds()
                     }) quarantined += id
             }
             val packets = snapshot.pendingEffects.values.filter { it.kind == EffectKind.MATERIALIZE }.groupBy { it.invasionId }

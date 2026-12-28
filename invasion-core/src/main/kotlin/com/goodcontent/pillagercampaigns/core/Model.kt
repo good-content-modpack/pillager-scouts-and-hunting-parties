@@ -162,14 +162,42 @@ data class InvasionState(
     var encounterEligibleTick: Long? = null,
     var routePursuedPlayerId: String? = null,
     var warningDeliveredAtEligibleTick: Long? = null,
+    val materializedEntityIds: MutableMap<String, String> = linkedMapOf(),
 ) {
     fun eligibleClock(ownerEligibleTick: Long): Long = encounterEligibleTick ?: ownerEligibleTick
     val members: List<MemberPlan> get() = waves.flatMap(WavePlan::members)
     val threatBudget: Int get() = waves.sumOf(WavePlan::budget)
 
+    fun acceptsMaterializedEntity(memberId: String?, entityId: String): Boolean =
+        memberId != null && memberId !in defeatedMemberIds && materializedEntityIds[memberId]?.let { it == entityId } != false
+
+    fun alreadyMaterialized(memberId: String): Boolean = memberId in materializedEntityIds ||
+        waves.any { wave -> wave.members.take(wave.materializedMembers.coerceAtLeast(0)).any { it.memberId == memberId } }
+
+    fun validMaterializedEntityIds(): Boolean {
+        val planned = members.mapTo(hashSetOf()) { it.memberId }
+        return materializedEntityIds.keys.all { it in planned } &&
+            materializedEntityIds.values.toSet().size == materializedEntityIds.size &&
+            materializedEntityIds.values.all(::validEntityId)
+    }
+
+    fun rememberMaterializedEntities(identities: Map<String, String>): Boolean {
+        val planned = members.mapTo(hashSetOf()) { it.memberId }
+        val combined = materializedEntityIds + identities
+        if (!identities.all { (member, entity) -> member in planned && validEntityId(entity) &&
+                materializedEntityIds[member]?.let { it == entity } != false } ||
+            combined.values.toSet().size != combined.size) return false
+        materializedEntityIds.putAll(identities)
+        return true
+    }
+
+    private fun validEntityId(id: String) = try { java.util.UUID.fromString(id).toString() == id }
+        catch (_: IllegalArgumentException) { false }
+
     internal fun detachedCopy() = copy(participantPlayerIds = participantPlayerIds.toList(),
         waves = waves.map { it.copy(members = it.members.toList()) }, defeatedMemberIds = defeatedMemberIds.toMutableSet(),
-        observedCells = LinkedHashMap(observedCells), usedAnchors = usedAnchors.toMutableList(), strategicRoute = strategicRoute.toMutableList())
+        observedCells = LinkedHashMap(observedCells), usedAnchors = usedAnchors.toMutableList(), strategicRoute = strategicRoute.toMutableList(),
+        materializedEntityIds = LinkedHashMap(materializedEntityIds))
 }
 
 @Serializable
@@ -184,6 +212,7 @@ data class PlayerPressureTrack(
     var joinedInvasionId: String? = null,
     var expediteNextEncounter: EncounterKind? = null,
     var forcedIntensity: Int? = null,
+    var forcedNextEncounter: EncounterKind? = null,
 )
 
 @Serializable
@@ -263,7 +292,9 @@ data class DirectorFrame(
     val liveCampaignMobs: Int = 0,
     val secondSpawnCount: Int = 0,
     val strategicRoutes: List<StrategicRouteObservation> = emptyList(),
-)
+) {
+    init { require(liveCampaignMobs >= 0 && secondSpawnCount >= 0) { "Campaign population counters cannot be negative" } }
+}
 
 data class DirectorTransition(val events: List<DirectorEvent>, val effects: List<DirectorEffect>)
 @Serializable data class DirectorEvent(val tick: Long, val type: String, val subjectId: String, val detail: String = "")

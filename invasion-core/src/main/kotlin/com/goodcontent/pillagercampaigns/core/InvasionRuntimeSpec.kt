@@ -22,7 +22,7 @@ data class InvasionRuntimeSpec(
         require(schemaVersion == CURRENT_SCHEMA_VERSION)
         require(revision == computedRevision())
         require(recruits.isNotEmpty() && recruits.map(RecruitSpec::entityId).distinct().size == recruits.size)
-        require(recruits.all { it.entityId.contains(':') && it.cost > 0 && it.unlockIntensity in 0..rules.maximumIntensity && it.weight > 0 && it.maximumPerSquad > 0 })
+        require(recruits.all { ENTITY_ID.matches(it.entityId) && it.cost > 0 && it.unlockIntensity in 0..rules.maximumIntensity && it.weight > 0 && it.maximumPerSquad > 0 })
         require(recruits.sumOf { it.weight.toLong() } <= Int.MAX_VALUE) { "recruit weight total exceeds Int.MAX_VALUE" }
         require(RosterPlanner.hasRequiredOpeningRecruit(recruits)) { "an affordable required tier-zero opening recruit is needed" }
     }
@@ -30,6 +30,7 @@ data class InvasionRuntimeSpec(
     companion object {
         const val CURRENT_SCHEMA_VERSION: Int = 3
         private val JSON = Json { encodeDefaults = true }
+        private val ENTITY_ID = Regex("[a-z0-9_.-]+:[a-z0-9_./-]+")
 
         fun create(rules: InvasionRules, recruits: List<RecruitSpec>): InvasionRuntimeSpec =
             InvasionRuntimeSpec(revision = "", rules = rules, recruits = recruits.sortedBy(RecruitSpec::entityId))

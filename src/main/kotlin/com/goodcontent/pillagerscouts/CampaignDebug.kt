@@ -3,6 +3,7 @@ package com.goodcontent.pillagerscouts
 import com.goodcontent.pillagerscouts.core.*
 import com.goodcontent.pillagerscouts.data.PillagerWorldData
 import com.goodcontent.pillagerscouts.system.CampaignDeparture
+import com.goodcontent.pillagerscouts.system.CampaignBatchPopulation
 import com.goodcontent.pillagerscouts.system.InvasionRoster
 import com.goodcontent.pillagerscouts.system.InvasionRuntime
 import com.goodcontent.pillagerscouts.system.VirtualCampaignRouting
@@ -46,7 +47,7 @@ internal object CampaignDebug {
             val track = snapshot.tracks[id]
             if (id in sessions || track?.invasion != null || track?.joinedInvasionId != null)
                 return "Player already belongs to a campaign or debug run"
-            val spec = InvasionRoster.runtimeSpec()
+            val spec = InvasionRoster.runtimeSpec(server)
             sessions[id] = Session(CampaignDebugRun(id, action == "gauntlet", snapshot, spec) { target, proposed ->
                 CampaignDeparture.select(server.overworld(), target, proposed, spec.rules.approachMaximumBlocks)
             })
@@ -57,7 +58,7 @@ internal object CampaignDebug {
             stop(server, id)
             return null
         }
-        return session.run.control(action)
+        return session.run.control(action, pendingDeath = session.died)
     }
 
     fun stop(server: MinecraftServer, playerId: String) {
@@ -85,14 +86,15 @@ internal object CampaignDebug {
     fun tick(server: MinecraftServer) {
         if (sessions.isEmpty() || server.overworld().gameTime % 20L != 0L) return
         val normal = PillagerWorldData.get(server).snapshotTracks().values
+        val batchPopulation = CampaignBatchPopulation { population(server, normal) }
         for ((id, session) in sessions.toMap()) {
             val player = server.playerList.getPlayer(java.util.UUID.fromString(id))
-            if (player == null) { stop(server, id); continue }
+            if (player == null) { stop(server, id); batchPopulation.invalidate(); continue }
             val run = session.run
             if (run.paused) continue
             val players = listOf(run.observe(PillagerCampaignsEvents.observePlayer(player)))
             val routes = PillagerCampaignsEvents.routes(server, players, listOf(run.track), run.rules)
-            val population = population(server, normal)
+            val population = batchPopulation.current()
             val recent = InvasionRuntime.spawnsLastSecond(server)
             val frame = DirectorFrame(20L, players, strategicRoutes = routes,
                 memberDefeats = session.defeats.toList(),
@@ -110,7 +112,13 @@ internal object CampaignDebug {
             InvasionRuntime.execute(server, effects, run.rules) { results ->
                 run.transition(DirectorFrame(0, effectResults = results))
             }
-            if (run.finished) stop(server, id)
+            if (run.finished) {
+                stop(server, id)
+                batchPopulation.invalidate()
+            } else if (frame.memberDefeats.isNotEmpty() || frame.targetDeaths.isNotEmpty() ||
+                effects.any { it.kind == EffectKind.MATERIALIZE || it.kind == EffectKind.RETIRE }) {
+                batchPopulation.invalidate()
+            }
         }
     }
 }

@@ -1,6 +1,9 @@
 package com.goodcontent.pillagerscouts.api
 
+import com.goodcontent.pillagerscouts.core.DirectorSnapshot
+import com.goodcontent.pillagerscouts.core.InvasionOutcome
 import com.goodcontent.pillagerscouts.core.InvasionPhase
+import com.goodcontent.pillagerscouts.core.invasionFor
 import com.goodcontent.pillagerscouts.data.PillagerWorldData
 import net.minecraft.server.level.ServerPlayer
 
@@ -9,20 +12,18 @@ object CampaignStatusApi {
     enum class PressureState { QUIET, GATHERING, APPROACHING, MATERIALIZED, SURVIVED }
 
     @JvmStatic
-    fun state(player: ServerPlayer): PressureState {
-        val track = PillagerWorldData.get(player.server).snapshot().tracks[player.uuid.toString()]
-            ?: return PressureState.QUIET
-        val invasion = track.invasion
-        if (invasion == null) {
-            return if (track.outcomeAdjustment < 0) PressureState.SURVIVED
-            else if (track.eligibleTicks > 0) PressureState.GATHERING
-            else PressureState.QUIET
-        }
+    fun state(player: ServerPlayer): PressureState =
+        state(PillagerWorldData.get(player.server).snapshot(), player.uuid.toString())
+
+    internal fun state(snapshot: DirectorSnapshot, playerId: String): PressureState {
+        val track = snapshot.tracks[playerId] ?: return PressureState.QUIET
+        val idle = if (track.eligibleTicks > 0) PressureState.GATHERING else PressureState.QUIET
+        val invasion = snapshot.invasionFor(playerId) ?: return idle
         return when (invasion.phase) {
             InvasionPhase.WARNED -> PressureState.GATHERING
             InvasionPhase.APPROACHING, InvasionPhase.READY_TO_MATERIALIZE -> PressureState.APPROACHING
             InvasionPhase.ACTIVE -> PressureState.MATERIALIZED
-            InvasionPhase.RETIRING -> PressureState.SURVIVED
+            InvasionPhase.RETIRING -> if (invasion.pendingOutcome == InvasionOutcome.CLEARED) PressureState.SURVIVED else idle
         }
     }
 }

@@ -25,7 +25,14 @@ data class RegionalPresence(val cells: MutableMap<String, PresenceCell> = linked
         // Admit the new occupied cell after eviction, so a full ledger cannot permanently
         // starve a newly settled region of its first few ticks.
         val cell = cells.getOrPut(key) { PresenceCell(x = position.x, z = position.z) }
-        cell.ticks = (cell.ticks + ticks).coerceAtMost(REQUIRED_TICKS * 4.0)
+        val next = cell.ticks + ticks
+        val retained = next.coerceAtMost(REQUIRED_TICKS * 4.0)
+        // Saved cells without moments retain their old representative position until
+        // new observed ticks move it. At saturation old contributions decay together.
+        val scale = retained / next
+        cell.sumX = ((cell.sumX ?: (cell.x * cell.ticks)) + position.x.toDouble() * ticks) * scale
+        cell.sumZ = ((cell.sumZ ?: (cell.z * cell.ticks)) + position.z.toDouble() * ticks) * scale
+        cell.ticks = retained
         cell.touched = sequence
     }
 
@@ -35,7 +42,10 @@ data class RegionalPresence(val cells: MutableMap<String, PresenceCell> = linked
         var total = 0.0
         for (z in gz - 8..gz + 8) for (x in gx - 8..gx + 8) {
             val cell = cells[key(position.dimension, x, z)] ?: continue
-            total += cell.ticks * influence(hypot(cell.x.toDouble() - position.x, cell.z.toDouble() - position.z))
+            if (cell.ticks <= 0) continue
+            val xMean = cell.sumX?.div(cell.ticks) ?: cell.x.toDouble()
+            val zMean = cell.sumZ?.div(cell.ticks) ?: cell.z.toDouble()
+            total += cell.ticks * influence(hypot(xMean - position.x, zMean - position.z))
         }
         return total
     }
@@ -58,4 +68,5 @@ data class RegionalPresence(val cells: MutableMap<String, PresenceCell> = linked
 }
 
 @Serializable
-data class PresenceCell(var ticks: Double = 0.0, var touched: Long = 0, val x: Int = 0, val z: Int = 0)
+data class PresenceCell(var ticks: Double = 0.0, var touched: Long = 0, val x: Int = 0, val z: Int = 0,
+                        var sumX: Double? = null, var sumZ: Double? = null)

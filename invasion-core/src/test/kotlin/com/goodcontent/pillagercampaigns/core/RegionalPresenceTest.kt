@@ -61,6 +61,24 @@ class RegionalPresenceTest {
         assertTrue(presence.familiar(home))
     }
 
+    @Test fun `same cell influence reflects observed ticks independent of initial visit and survives reload`() {
+        val near = home.copy(x = 31)
+        val query = home.copy(x = 159)
+        val results = listOf(false, true).map { reverse ->
+            val ledger = RegionalPresence()
+            if (!reverse) ledger.record(home)
+            repeat(1800) { ledger.record(near, 20) }
+            if (reverse) ledger.record(home)
+            val saved = Json.decodeFromString<RegionalPresence>(Json.encodeToString(ledger))
+            assertTrue(saved.familiar(query))
+            saved.accumulatedTicks(query)
+        }
+        assertEquals(results[0], results[1])
+        val prior = Json.decodeFromString<RegionalPresence>("""{"cells":{"minecraft:overworld|0|0":{"ticks":36000,"x":0,"z":0}}}""")
+        assertFalse(prior.familiar(query))
+        assertTrue(prior.familiar(home))
+    }
+
     @Test fun `falloff is smooth continuous and queries have no cell boundary jumps`() {
         assertEquals(1.0, RegionalPresence.influence(128.0))
         assertEquals(0.0, RegionalPresence.influence(256.0))

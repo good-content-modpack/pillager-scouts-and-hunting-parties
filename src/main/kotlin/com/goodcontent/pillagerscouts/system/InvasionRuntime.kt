@@ -62,6 +62,7 @@ internal object CampaignTargetPolicy {
 object InvasionRuntime {
     private val spawnBudgets = Collections.synchronizedMap(WeakHashMap<MinecraftServer, CampaignCommitBudget>())
     private fun budget(server: MinecraftServer) = spawnBudgets.computeIfAbsent(server) { CampaignCommitBudget() }
+    private val inFlight = Collections.synchronizedMap(WeakHashMap<MinecraftServer, MutableSet<String>>())
     const val INVASION_TAG = "PillagerCampaignsInvasion"
     const val MEMBER_TAG = "PillagerCampaignsMember"
     const val TARGET_TAG = "PillagerCampaignsTarget"
@@ -169,14 +170,42 @@ object InvasionRuntime {
                             notifications: MutableList<() -> Unit>,
                             commits: CampaignCommitBudget = budget(level.server),
                             tick: Long = level.server.overworld().gameTime): Boolean? {
+        val active = inFlight.computeIfAbsent(level.server) { mutableSetOf() }
+        if (!active.add(effect.invasionId)) return null
+        try {
+            return materializePacket(level, target, effect, rules, notifications, commits, tick)
+        } finally {
+            active.remove(effect.invasionId)
+        }
+    }
+
+    private fun materializePacket(level: ServerLevel, target: ServerPlayer, effect: DirectorEffect, rules: InvasionRules,
+                                  notifications: MutableList<() -> Unit>, commits: CampaignCommitBudget, tick: Long): Boolean? {
         val server = level.server
+        val data = PillagerWorldData.get(server)
+        val debug = effect.invasionId.startsWith("debug:")
+        val invasion = if (debug) CampaignDebug.invasion(effect.invasionId) else data.invasionSnapshot(effect.invasionId)
+        if (invasion == null || data.isQuarantined(effect.invasionId)) return rejected(level, effect, "missing_campaign_owner")
+        fun remember(identities: Map<String, String>): Boolean = if (debug)
+            CampaignDebug.invasion(effect.invasionId)?.rememberMaterializedEntities(identities) == true
+        else data.rememberMaterializedEntities(effect.invasionId, identities)
         if (!spawnTargetEligible(level, target, effect.invasionId)) return rejected(level, effect, "target_ineligible")
         val anchor = effect.anchor?.takeIf { it.dimension == level.dimension().location().toString() } ?: return false
         val anchorPos = BlockPos(anchor.x, anchor.y, anchor.z)
         val targetPos = target.blockPosition()
         if (!LoadedSpawnChecks.loadedRectangle(level, anchorPos, targetPos)) return rejected(level, effect, "unloaded_approach")
-        val existing = liveMembers(server, effect.invasionId).associateBy { it.persistentData.getString(MEMBER_TAG) }
-        val missing = effect.members.filter { it.memberId !in existing }
+        val requested = effect.members.mapTo(hashSetOf()) { it.memberId }
+        val planned = invasion.waves.getOrNull(effect.waveIndex)?.members.orEmpty().mapTo(hashSetOf()) { it.memberId }
+        if (requested.size != effect.members.size || !planned.containsAll(requested))
+            return rejected(level, effect, "unexpected_packet_members")
+        val observations = liveMembers(server, effect.invasionId).mapNotNull { mob ->
+            memberId(mob)?.takeIf { it in requested && invasion.acceptsMaterializedEntity(it, mob.stringUUID) }
+                ?.let { it to mob.stringUUID }
+        }
+        val existing = observations.toMap()
+        if (existing.size != observations.size || (existing.isNotEmpty() && !remember(existing)))
+            return rejected(level, effect, "conflicting_member_identity")
+        val missing = effect.members.filter { it.memberId !in existing && !invasion.alreadyMaterialized(it.memberId) }
         if (missing.isEmpty()) return true
         val positions = LoadedSpawnChecks.memberPositions(level, anchorPos, missing.size)
         if (positions.size != missing.size) return rejected(level, effect, "insufficient_positions")
@@ -184,14 +213,13 @@ object InvasionRuntime {
 
         // Resolve the persisted encounter tier rather than inferring it from wave index: later
         // intensity tiers also have a first wave, and retries keep the same saved invasion.
-        val invasion = CampaignDebug.invasion(effect.invasionId)
-            ?: PillagerWorldData.get(server).snapshotTracks()[effect.playerId]?.invasion
-        val firstTier = invasion?.takeIf { it.invasionId == effect.invasionId }?.intensity == 0
+        val firstTier = invasion.intensity == 0
         // Old saved tier-zero waves can still reference an archer from the previous roster.
         // Materialize it as a native-crossbow pillager without changing saved member IDs.
         fun recruitId(member: com.goodcontent.pillagerscouts.core.MemberPlan) =
             if (firstTier && member.recruitId == "takesapillage:archer") "minecraft:pillager" else member.recruitId
 
+        val joined = mutableListOf<Mob>()
         fun insert() = insertCampaignPacket(missing.zip(positions),
             create = { (member, _) ->
                 val id = ResourceLocation.tryParse(recruitId(member))
@@ -233,7 +261,8 @@ object InvasionRuntime {
             },
             approachLoaded = { spawnTargetEligible(level, target, effect.invasionId) &&
                 target.blockPosition() == targetPos && LoadedSpawnChecks.loadedRectangle(level, anchorPos, targetPos) },
-            insert = { mob -> level.addFreshEntity(mob) && level.getEntity(mob.uuid) === mob },
+            insert = { mob -> (exactCandidate(level, mob, mob.blockPosition()) &&
+                level.addFreshEntity(mob) && level.getEntity(mob.uuid) === mob).also { if (it) joined += mob } },
             discard = Entity::discard,
         )
         val packet = when (val admission = commits.attempt(tick, missing.size,
@@ -250,6 +279,11 @@ object InvasionRuntime {
                 }
             }
             return rejected(level, effect, reason)
+        }
+        if (!remember(joined.associate { it.persistentData.getString(MEMBER_TAG) to it.stringUUID })) {
+            // A synchronous listener may have retired the encounter during admission.
+            joined.forEach(Entity::discard)
+            return rejected(level, effect, "lost_campaign_owner")
         }
         notifications += {
             CampaignTraceBridge.record(effect.invasionId, anchorPos) {
@@ -280,9 +314,7 @@ object InvasionRuntime {
     internal fun exactCandidate(level: ServerLevel, mob: Mob, pos: BlockPos): Boolean {
         if (level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) return false
         if (!level.worldBorder.isWithinBounds(pos)) return false
-        if (!level.getFluidState(pos).isEmpty || !level.getFluidState(pos.above()).isEmpty) return false
-        if (!level.getBlockState(pos).getCollisionShape(level, pos).isEmpty) return false
-        if (!level.getBlockState(pos.above()).getCollisionShape(level, pos.above()).isEmpty) return false
+        if (!LoadedSpawnChecks.clearSpawnSpace(level, pos) || !LoadedSpawnChecks.clearSpawnSpace(level, pos.above())) return false
         return level.noCollision(mob)
     }
 
@@ -291,13 +323,18 @@ object InvasionRuntime {
         return true
     }
 
-    fun liveMembers(server: MinecraftServer, invasionId: String): List<Mob> = server.allLevels.flatMap { level ->
-        level.allEntities.filterIsInstance<Mob>()
-            .filter { it.persistentData.getString(INVASION_TAG) == invasionId }.toList()
+    fun liveMembers(server: MinecraftServer, invasionId: String): List<Mob> = buildList {
+        for (level in server.allLevels) for (entity in level.allEntities) {
+            if (entity is Mob && entity.persistentData.getString(INVASION_TAG) == invasionId) add(entity)
+        }
     }
 
-    fun liveCampaignPopulation(server: MinecraftServer): Int = server.allLevels.sumOf { level ->
-        level.allEntities.filterIsInstance<Mob>().count { it.persistentData.contains(INVASION_TAG) }
+    fun liveCampaignPopulation(server: MinecraftServer): Int {
+        var count = 0
+        for (level in server.allLevels) for (entity in level.allEntities) {
+            if (entity is Mob && entity.persistentData.contains(INVASION_TAG)) count++
+        }
+        return count
     }
 
     fun spawnsLastSecond(server: MinecraftServer): Int = budget(server).recent(server.overworld().gameTime)

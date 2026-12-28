@@ -45,6 +45,11 @@ class InvasionDirector private constructor(
     fun snapshotTracks(): Map<String, PlayerPressureTrack> = state.snapshotTracks()
 
     fun hasInvasion(id: String): Boolean = find(id) != null
+    fun invasionSnapshot(id: String): InvasionState? = find(id)?.detachedCopy()
+    fun acceptsMaterializedEntity(id: String, memberId: String?, entityId: String): Boolean =
+        find(id)?.acceptsMaterializedEntity(memberId, entityId) == true
+    fun rememberMaterializedEntities(id: String, entities: Map<String, String>): Boolean =
+        find(id)?.rememberMaterializedEntities(entities) == true
     fun isPillaging(id: String): Boolean = find(id)?.pillageUntilTick != null
     fun activeInvasionIdFor(playerId: String): String? = state.invasionFor(playerId)?.invasionId
 
@@ -65,6 +70,7 @@ class InvasionDirector private constructor(
         fun candidates(kind: EncounterKind) = available.filter { player ->
             val track = track(player.playerId)
             track.invasion == null && track.joinedInvasionId == null &&
+                (track.forcedNextEncounter ?: track.expediteNextEncounter)?.let { it == kind } != false &&
                 track.eligibleTicks >= due(track, kind) - dispatchLead(kind)
         }.sortedWith(compareBy<PlayerObservation> { due(track(it.playerId), kind) - track(it.playerId).eligibleTicks }
             .thenBy { it.playerId })
@@ -96,6 +102,7 @@ class InvasionDirector private constructor(
         val track = track(primary.playerId)
         track.encounterSequence++
         val timeTier = (track.eligibleTicks / spec.rules.timeTierTicks).toInt()
+        track.forcedNextEncounter = null
         val intensity = track.forcedIntensity?.also { track.forcedIntensity = null }
             ?: (timeTier + track.outcomeAdjustment).coerceIn(0, spec.rules.maximumIntensity)
         val id = debugId ?: "${kind.name.lowercase()}:${primary.playerId}:g${++state.campaignGeneration}"
@@ -339,8 +346,9 @@ class InvasionDirector private constructor(
                         events += event("materialization_failed", invasion.invasionId)
                     }
                 }
-                EffectKind.RETIRE -> if (result.successful)
+                EffectKind.RETIRE -> if (result.successful) {
                     resolve(track, invasion.pendingOutcome ?: InvasionOutcome.RETIRED, events)
+                } else publish(effect.copy(effectId = ""))
             }
         }
     }
@@ -463,8 +471,9 @@ class InvasionDirector private constructor(
                     require(command.intensity == null || command.intensity in 0..spec.rules.maximumIntensity)
                     if (command.kind == EncounterKind.SCOUT) it.nextScoutEligibleTick = it.eligibleTicks
                     else it.nextAssaultEligibleTick = it.eligibleTicks
-                    if (command.expediteTravel) it.expediteNextEncounter = command.kind
-                    if (command.intensity != null) it.forcedIntensity = command.intensity
+                    it.forcedNextEncounter = command.kind
+                    it.expediteNextEncounter = command.kind.takeIf { command.expediteTravel }
+                    it.forcedIntensity = command.intensity
                     events += event("forced", command.playerId, command.kind.name.lowercase())
                 }
                 is DirectorCommand.Reset -> if (command.playerId == null) {
@@ -638,15 +647,15 @@ class InvasionDirector private constructor(
 
 object EncounterPolicy {
     fun memberCount(kind: EncounterKind, intensity: Int, players: Int, rules: InvasionRules): Int {
-        require(players > 0)
+        require(players > 0 && intensity in 0..rules.maximumIntensity)
+        fun interpolate(minimum: Int, maximum: Int): Long = minimum.toLong() +
+            (maximum.toLong() - minimum) * intensity / rules.maximumIntensity.coerceAtLeast(1)
         return when (kind) {
-            EncounterKind.SCOUT -> (3 + 3 * intensity / rules.maximumIntensity.coerceAtLeast(1) +
-                2 * (players - 1)).coerceAtMost(rules.scoutGroupCap)
+            EncounterKind.SCOUT -> (interpolate(rules.scoutMinimumMembers, rules.scoutMaximumMembers) +
+                2L * (players - 1)).coerceAtMost(rules.scoutGroupCap.toLong()).toInt()
             EncounterKind.ASSAULT -> {
-                val base = rules.assaultMinimumMembers +
-                    (rules.assaultMaximumMembers - rules.assaultMinimumMembers) * intensity /
-                    rules.maximumIntensity.coerceAtLeast(1)
-                ceil(base * (1.0 + 0.5 * (players - 1))).toInt().coerceAtMost(rules.assaultGroupCap)
+                val base = interpolate(rules.assaultMinimumMembers, rules.assaultMaximumMembers)
+                ((base * (players.toLong() + 1) + 1) / 2).coerceAtMost(rules.assaultGroupCap.toLong()).toInt()
             }
         }
     }

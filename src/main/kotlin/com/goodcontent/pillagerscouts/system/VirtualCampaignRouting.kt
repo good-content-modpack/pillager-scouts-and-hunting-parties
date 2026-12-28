@@ -8,6 +8,7 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability.Bounds
 import com.goodcontent.pillagercampaigns.core.VirtualReachability.Cell
 import com.goodcontent.pillagercampaigns.core.VirtualReachability.Point
 import com.goodcontent.pillagercampaigns.core.VirtualReachability.Result
+import com.goodcontent.pillagercampaigns.core.WitnessSpawnCursor
 import net.minecraft.core.BlockPos
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
@@ -26,6 +27,7 @@ internal object VirtualCampaignRouting {
     private const val MAX_JOBS = 3
     private const val MAX_COMPLETED = 3
     private const val EXPANSIONS_PER_TICK = 128
+    private const val PACKET_PROBES_PER_TICK = 4
     private const val TOTAL_EXPANSIONS = 16_384
     private const val MAX_SAVED_CHUNKS = 192
     private const val MAX_WITNESS = 1_536
@@ -127,7 +129,9 @@ internal object VirtualCampaignRouting {
         proof.view.prefetch(proof.path)
         val result = proof.validator.validate(proof.path)
         val gate = when (result) {
-            is Result.Reachable -> Admission.READY
+            is Result.Reachable -> if (VirtualReachability.connectedEndpoint(proof.path.last(), liveTarget.toPoint(),
+                level.minBuildHeight..level.maxBuildHeight - 1, VirtualCampaignTerrain(level, 0)::cell))
+                Admission.READY else Admission.REJECT
             Result.Running -> if (proof.verificationStarted == Long.MAX_VALUE || level.gameTime - proof.verificationStarted < MAX_TICKS)
                 Admission.WAIT else Admission.REJECT
             else -> Admission.REJECT
@@ -160,6 +164,7 @@ internal object VirtualCampaignRouting {
         private val startTick = level.gameTime
         private var solver: VirtualReachability? = null
         private lateinit var bounds: Bounds
+        private var anchors: WitnessSpawnCursor? = null
         val expanded: Int get() = solver?.expanded ?: 0
         var done: Outcome? = null
             private set
@@ -187,9 +192,16 @@ internal object VirtualCampaignRouting {
             }
             view.beginSlice()
             val search = solver ?: prepare() ?: return
+            anchors?.let { done = selectAnchor(search.witness, it); return }
             done = when (val result = search.advance(EXPANSIONS_PER_TICK)) {
                 Result.Running -> null
-                is Result.Reachable -> finish(search.witness)
+                is Result.Reachable -> {
+                    if (search.witness.size > MAX_WITNESS) Outcome(reason = "virtual_witness_budget")
+                    else {
+                        anchors = WitnessSpawnCursor(search.witness, band.min..band.max)
+                        null // Anchor probing has a separate bounded slice.
+                    }
+                }
                 Result.Unreachable -> Outcome(reason = "no_virtual_route")
                 is Result.Unknown -> Outcome(reason = when (result.reason) {
                     VirtualReachability.UnknownReason.SEARCH_BUDGET -> "virtual_search_budget"
@@ -198,17 +210,17 @@ internal object VirtualCampaignRouting {
             }
         }
 
-        private fun finish(path: List<Point>): Outcome {
-            if (path.size > MAX_WITNESS) return Outcome(reason = "virtual_witness_budget")
+        private fun selectAnchor(path: List<Point>, cursor: WitnessSpawnCursor): Outcome? {
             val targetBlock = target.blockPos()
-            val anchor = VirtualReachability.spawnPoint(path, band.min..band.max) { step ->
-                excluded.none { it.x == step.x && it.z == step.z } &&
-                    LoadedSpawnChecks.loadedRectangle(level, step.blockPos(), targetBlock) &&
+            val anchor = cursor.scan(EXPANSIONS_PER_TICK, PACKET_PROBES_PER_TICK,
+                preflight = { step -> level.isPositionEntityTicking(step.blockPos()) &&
+                    excluded.none { it.x == step.x && it.z == step.z } },
+                validate = { step -> LoadedSpawnChecks.loadedRectangle(level, step.blockPos(), targetBlock) &&
                     LoadedSpawnChecks.memberPositions(level, step.blockPos(), packetSize).let { packet ->
                         packet.size == packetSize && packet.all(level::isPositionEntityTicking)
-                    }
-            } ?: return Outcome(reason = "virtual_connected_no_spawn_on_witness")
-            return Outcome(Proof(level, request, goal, anchor.toBlockPoint(goal.dimension), path, bounds))
+                    } })
+            if (anchor != null) return Outcome(Proof(level, request, goal, anchor.toBlockPoint(goal.dimension), path, bounds))
+            return if (cursor.exhausted) Outcome(reason = "virtual_connected_no_spawn_on_witness") else null
         }
 
         private fun prepare(): VirtualReachability? {

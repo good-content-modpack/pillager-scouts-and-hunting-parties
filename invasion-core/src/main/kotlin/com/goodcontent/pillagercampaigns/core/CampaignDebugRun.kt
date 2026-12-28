@@ -65,15 +65,23 @@ class CampaignDebugRun(
     }
 
     /** Only expire a timer. The next real frame must still satisfy every non-time gate. */
-    fun control(action: String): String? {
+    fun control(action: String, pendingDeath: Boolean = false): String? {
         when (action) {
-            "pause" -> if (paused) return "Already paused" else paused = true
+            "pause" -> {
+                if (pendingDeath || track.invasion?.pillageUntilTick != null) return "Post-death retirement in progress"
+                if (paused) return "Already paused"
+                paused = true
+            }
             "resume" -> if (!paused) return "Not paused" else paused = false
             "advance" -> {
                 if (paused) return "Resume the debug run first"
                 val invasion = track.invasion
                 when {
-                    invasion == null -> track.nextAssaultEligibleTick = minOf(track.nextAssaultEligibleTick, track.eligibleTicks + lead)
+                    invasion == null -> {
+                        val deadline = track.eligibleTicks + lead
+                        if (track.nextAssaultEligibleTick <= deadline) return "Waiting for eligible dispatch; no timer to advance"
+                        track.nextAssaultEligibleTick = deadline
+                    }
                     invasion.pillageUntilTick != null -> return "Post-death retirement in progress"
                     invasion.phase == InvasionPhase.APPROACHING -> {
                         if (invasion.strategicTravelMilliBlocks < invasion.strategicJourneyTotalMilliBlocks ||

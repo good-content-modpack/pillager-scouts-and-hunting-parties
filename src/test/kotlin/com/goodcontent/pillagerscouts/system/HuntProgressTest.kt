@@ -1,10 +1,39 @@
 package com.goodcontent.pillagerscouts.system
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class HuntProgressTest {
+    @Test fun `stalled direct probe switches sides and allows a different partial endpoint`() {
+        val probes = HuntProbeState<String>()
+        assertEquals(0, probes.choice(false, 0))
+        probes.started(0, "wall", false)
+        assertEquals(1, probes.choice(true, 0))
+        probes.started(1, "doorway", true)
+        assertEquals(0, probes.choice(false, 0))
+        assertFalse(probes.partialAdvances(0, "wall", 18.0, 30.0))
+        assertTrue(probes.partialAdvances(0, "beyond opening", 12.0, 30.0))
+        assertFalse(probes.partialAdvances(1, "beyond opening", 12.0, 30.0))
+    }
+
+    @Test fun `denied hunters retry before successful hunters cooldown expires`() {
+        val due = LongArray(9) { 70L }
+        val served = mutableSetOf<Int>()
+        for (now in 70L..72L) {
+            var spent = 0
+            for (id in due.indices) {
+                if (due[id] > now) continue
+                if (spent < 4) {
+                    spent++
+                    served += id
+                    due[id] = now + 20
+                } else due[id] = huntRetryAfterBudgetDenial(now)
+            }
+        }
+        assertEquals(due.indices.toSet(), served)
+    }
     @Test fun idleAndMovingPathsHaveDifferentGracePeriods() {
         val progress = HuntProgress()
         assertFalse(progress.stalled(0, "a", 0.0, 0.0, 0.0, true))

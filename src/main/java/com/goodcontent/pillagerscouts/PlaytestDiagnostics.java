@@ -18,12 +18,7 @@ public final class PlaytestDiagnostics {
     }
     @SubscribeEvent public static void stopped(ServerStoppedEvent event) { LOG.reset("server"); }
 
-    @Mod.EventBusSubscriber(modid = "pillager_scouts", value = net.minecraftforge.api.distmarker.Dist.CLIENT)
-    public static final class ClientLifecycle {
-        @SubscribeEvent public static void disconnect(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
-            LOG.reset("client");
-        }
-    }
+    // Campaign producers are server-side. Integrated client logout must not flush their window.
 
     @Mod.EventBusSubscriber(modid = "pillager_scouts", bus = Mod.EventBusSubscriber.Bus.MOD)
     public static final class Startup {

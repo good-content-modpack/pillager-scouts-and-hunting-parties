@@ -83,13 +83,28 @@ class CampaignDebugRunTest {
         assertEquals(1, step().effects.single().waveIndex)
         val invasion = assertNotNull(run.track.invasion)
         assertTrue(invasion.defeatedMemberIds.isEmpty())
+        assertNotNull(run.control("pause", pendingDeath = true))
+        assertFalse(run.paused)
         run.transition(DirectorFrame(0, targetDeaths = listOf(TargetDeathObservation(player.playerId))))
+        assertNotNull(run.control("pause"))
+        assertFalse(run.paused)
         assertNotNull(run.control("advance"))
         val retire = run.transition(DirectorFrame(600)).effects.single()
         assertEquals(EffectKind.RETIRE, retire.kind)
         run.transition(DirectorFrame(0, effectResults = listOf(EffectResult(retire.effectId))))
         assertTrue(run.finished)
         assertTrue(step().effects.isEmpty())
+    }
+
+    @Test fun `advance reports no timer change while waiting for eligible dispatch`() {
+        val run = newRun(false)
+        val original = run.track.nextAssaultEligibleTick
+        assertContains(assertNotNull(run.control("advance")), "eligible dispatch")
+        run.track.nextAssaultEligibleTick += 100
+        assertNull(run.control("advance"))
+        assertEquals(original, run.track.nextAssaultEligibleTick)
+        assertContains(assertNotNull(run.control("advance")), "eligible dispatch")
+        assertNull(run.track.invasion)
     }
 
     @Test fun `joined player resolves to host and neither can start a second run`() {

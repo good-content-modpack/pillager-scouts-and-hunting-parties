@@ -53,7 +53,7 @@ object PillagerCampaignsEvents {
         if (PillagerCampaignsConfig.disableVanillaPatrolSpawning.get()) {
             event.server.gameRules.getRule(GameRules.RULE_DO_PATROL_SPAWNING).set(false, event.server)
         }
-        PillagerWorldData.get(event.server).attach(InvasionRoster.runtimeSpec(), event.server.overworld())
+        PillagerWorldData.get(event.server).attach(InvasionRoster.runtimeSpec(event.server), event.server.overworld())
         nextStrategicRouteAttempt.clear()
         VirtualCampaignRouting.clear()
     }
@@ -61,12 +61,14 @@ object PillagerCampaignsEvents {
     @SubscribeEvent
     fun onLogout(event: PlayerEvent.PlayerLoggedOutEvent) {
         val player = event.entity as? ServerPlayer ?: return
+        CampaignHarnessCommands.forgetProtection(player)
         CampaignDebug.stop(player.server, player.uuid.toString())
     }
 
     @SubscribeEvent
     fun onDimensionChange(event: PlayerEvent.PlayerChangedDimensionEvent) {
         val player = event.entity as? ServerPlayer ?: return
+        CampaignHarnessCommands.forgetProtection(player)
         CampaignDebug.stop(player.server, player.uuid.toString())
     }
 
@@ -80,9 +82,16 @@ object PillagerCampaignsEvents {
     @SubscribeEvent
     fun onServerStopped(event: ServerStoppedEvent) {
         observations.remove(event.server)
+        CampaignHarnessCommands.forgetProtection(event.server)
         InvasionRuntime.clearSpawnBudget(event.server)
+        InvasionRoster.invalidate(event.server)
         CampaignDebug.clear()
         VirtualCampaignRouting.clear()
+    }
+
+    @SubscribeEvent
+    fun afterDataReload(event: net.minecraftforge.event.OnDatapackSyncEvent) {
+        if (event.player == null) InvasionRoster.invalidate(event.playerList.server)
     }
 
     @SubscribeEvent
@@ -123,10 +132,11 @@ object PillagerCampaignsEvents {
         commands: List<DirectorCommand> = emptyList(),
         injectedDefeats: List<MemberDefeatObservation> = emptyList(),
         playersOverride: List<PlayerObservation>? = null,
+        effectScope: (com.goodcontent.pillagerscouts.core.DirectorEffect) -> Boolean = { true },
     ): DirectorTransition {
         val data = PillagerWorldData.get(server)
         if (data.isReadOnly()) return DirectorTransition(emptyList(), emptyList())
-        val spec = InvasionRoster.runtimeSpec()
+        val spec = InvasionRoster.runtimeSpec(server)
         val tracks = data.snapshotTracks().values
         val liveInvasions = tracks.mapNotNull { it.invasion?.invasionId }.toSet() + CampaignDebug.runs().map { it.id }
         nextStrategicRouteAttempt.keys.retainAll(liveInvasions)
@@ -146,7 +156,7 @@ object PillagerCampaignsEvents {
             secondSpawnCount = InvasionRuntime.spawnsLastSecond(server),
         )
         val transition = data.transition(frame, spec)
-        InvasionRuntime.execute(server, transition.effects, spec.rules) { results ->
+        InvasionRuntime.execute(server, transition.effects.filter(effectScope), spec.rules) { results ->
             data.transition(DirectorFrame(0L, effectResults = results), spec)
         }
         return transition
@@ -250,6 +260,13 @@ object PillagerCampaignsEvents {
     }
 
     @SubscribeEvent
+    fun onHarnessAttack(event: net.minecraftforge.event.entity.living.LivingAttackEvent) {
+        val player = event.entity as? ServerPlayer ?: return
+        if (!event.source.`is`(net.minecraft.tags.DamageTypeTags.BYPASSES_INVULNERABILITY) &&
+            CampaignHarnessCommands.isProtected(player)) event.isCanceled = true
+    }
+
+    @SubscribeEvent
     fun onLivingHurt(event: LivingHurtEvent) {
         val victimId = InvasionRuntime.invasionId(event.entity)
         val attackerId = InvasionRuntime.invasionId(event.source.entity)
@@ -291,9 +308,11 @@ object PillagerCampaignsEvents {
         val data = PillagerWorldData.get(server)
         // An unreadable save, or a quarantined encounter, is not evidence that its mobs are stale.
         if (data.isQuarantined(invasionId)) return
-        val active = if (invasionId.startsWith("debug:")) CampaignDebug.invasion(invasionId) != null
-            else data.hasInvasion(invasionId)
-        if (!active) {
+        val member = InvasionRuntime.memberId(mob)
+        val eligible = if (invasionId.startsWith("debug:"))
+            CampaignDebug.invasion(invasionId)?.acceptsMaterializedEntity(member, mob.stringUUID) == true
+        else data.acceptsMaterializedEntity(invasionId, member, mob.stringUUID)
+        if (!eligible) {
             // Join fires before the entity receives its world-removal callback. Discard alone
             // would still let Forge register and track an already-removed, unticking ghost.
             event.isCanceled = true
@@ -407,7 +426,7 @@ object PillagerCampaignsEvents {
             return 0
         }
         val data = PillagerWorldData.get(source.server)
-        val spec = InvasionRoster.runtimeSpec()
+        val spec = InvasionRoster.runtimeSpec(source.server)
         val before = data.snapshot()
         val existing = before.tracks[player.uuid.toString()]
         if (existing?.invasion != null || existing?.joinedInvasionId != null || CampaignDebug.forPlayer(player.uuid.toString()) != null) {
@@ -418,9 +437,9 @@ object PillagerCampaignsEvents {
             listOf(DirectorCommand.Force(player.uuid.toString(), kind, expediteTravel = true)),
             playersOverride = listOf(observation))
         val created = data.snapshot().tracks[player.uuid.toString()]?.invasion
-        if (created == null) {
-            data.restoreSnapshot(before, spec)
-            source.sendFailure(Component.literal("Cannot force a campaign: the Director rejected the encounter before local materialization"))
+        if (created?.kind != kind) {
+            if (created == null) data.restoreSnapshot(before, spec)
+            source.sendFailure(Component.literal("Cannot force a campaign: the Director did not create the requested encounter kind"))
             return 0
         }
         advance(source.server, 0L, playersOverride = listOf(observation))
@@ -481,7 +500,7 @@ object PillagerCampaignsEvents {
         Files.createDirectories(directory)
         val target = directory.resolve("invasion-runtime-spec.json")
         val temporary = directory.resolve("invasion-runtime-spec.json.tmp")
-        Files.writeString(temporary, Json { prettyPrint = true; encodeDefaults = true }.encodeToString(InvasionRoster.runtimeSpec()))
+        Files.writeString(temporary, Json { prettyPrint = true; encodeDefaults = true }.encodeToString(InvasionRoster.runtimeSpec(source.server)))
         runCatching { Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
             .getOrElse { Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING) }
         source.sendSuccess({ Component.literal("Exported $target") }, true)

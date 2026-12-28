@@ -43,6 +43,39 @@ class VirtualReachabilityTest {
         }))
     }
 
+    @Test fun `pending later neighbor cannot jump ahead of weighted search budget`() {
+        val end = Point(2, 1, 0)
+        val south = Point(0, 1, 1)
+        var pending = true
+        fun search(delay: Boolean) = VirtualReachability(origin, bounds, { it == end }, { 2 * it.lowerBoundTo(end) }, 1,
+            { if (delay && pending && it == south) Cell.PENDING else flat(it) })
+        val delayed = search(true)
+        assertEquals(Result.Running, delayed.advance(64))
+        assertEquals(0, delayed.expanded)
+        // Staying pending must not let the already queued east node take a turn.
+        assertEquals(Result.Running, delayed.advance(64))
+        pending = false
+        assertEquals(settle(search(false)), settle(delayed))
+        assertEquals(Result.Unknown(UnknownReason.SEARCH_BUDGET), settle(delayed))
+        assertEquals(1, delayed.expanded)
+    }
+
+    @Test fun `stale frontier entry costs a poll even without an expansion`() {
+        val search = VirtualReachability(origin, Bounds(0..2, 0..3, 0..1), { false }, { point ->
+            if (point.z == 1) 0 else 100 * point.x
+        }, 99, { point -> if (point.x in 0..2 && point.z in 0..1) flat(point) else Cell.OBSTACLE })
+        var staleSlice = false
+        for (slice in 0..20) {
+            val expanded = search.expanded
+            val result = search.advance(1)
+            assertTrue(search.pollsLastSlice <= 1)
+            if (result != Result.Running) break
+            if (search.expanded == expanded) staleSlice = true
+        }
+        assertTrue(staleSlice)
+        assertEquals(Result.Unreachable, search.advance(1))
+    }
+
     @Test fun `budget and boundary truncation cannot prove a blockage`() {
         assertEquals(Result.Unknown(UnknownReason.SEARCH_BUDGET), settle(query(max = 2, terrain = ::flat)))
         assertEquals(Result.Unknown(UnknownReason.TERRAIN_OR_BOUNDARY), settle(query(
@@ -96,6 +129,35 @@ class VirtualReachabilityTest {
         gateData = Cell.PENDING
         assertEquals(Result.Running, search.validate(route))
         assertEquals(Result.Unreachable, search.validate(listOf(origin, goal)))
+    }
+
+    @Test fun `moved target within tolerance still needs a live connection through the door`() {
+        val old = Point(0, 1, 0)
+        val moved = Point(2, 1, 0)
+        fun hall(p: Point, open: Boolean): Cell = when {
+            p.x == 1 && p.y >= 1 && !(open && p.z == 0) -> Cell.OBSTACLE
+            else -> flat(p)
+        }
+        assertTrue(VirtualReachability.connectedEndpoint(old, moved, 0..12) { hall(it, true) })
+        assertEquals(false, VirtualReachability.connectedEndpoint(old, moved, 0..12) { hall(it, false) })
+        assertEquals(false, VirtualReachability.connectedEndpoint(old, moved, 0..12) {
+            if (it.x == 1) Cell.UNKNOWN else flat(it)
+        })
+    }
+
+    @Test fun `witness scanning bounds expensive probes and resumes in original order`() {
+        val path = (0..9).map { Point(it, 1, 0) }
+        val cursor = WitnessSpawnCursor(path, 1..9)
+        val checked = mutableListOf<Int>()
+        fun scan() = cursor.scan(3, 2, { it.x >= 2 }) { point -> checked += point.x; point.x == 8 }
+        assertEquals(null, scan()) // Two inactive cells consumed scan work, but no placement work.
+        assertEquals(listOf(2), checked)
+        assertEquals(null, scan())
+        assertEquals(listOf(2, 3, 4), checked)
+        assertEquals(null, scan())
+        assertEquals(listOf(2, 3, 4, 5, 6), checked)
+        assertEquals(path[8], scan())
+        assertEquals((2..8).toList(), checked)
     }
 
     private fun query(

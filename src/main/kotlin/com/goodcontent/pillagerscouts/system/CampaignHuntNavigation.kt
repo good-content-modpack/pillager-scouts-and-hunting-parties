@@ -1,5 +1,6 @@
 package com.goodcontent.pillagerscouts.system
 
+import net.minecraft.core.BlockPos
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.Mob
@@ -11,8 +12,7 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
     private val progress = HuntProgress()
     private var nextAttempt = Long.MIN_VALUE
     private var failures = 0
-    private var candidate = 0
-    private var detouring = false
+    private val probes = HuntProbeState<BlockPos>()
     private var targetId: java.util.UUID? = null
     private var destination: Vec3? = null
 
@@ -21,8 +21,7 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
         targetId = null
         destination = null
         failures = 0
-        candidate = 0
-        detouring = false
+        probes.reset()
         nextAttempt = Long.MIN_VALUE
     }
 
@@ -44,13 +43,17 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
         // Block-position createPath uses a mob-centred searchRange + 8 region. Shrink
         // the search near the loaded edge rather than requiring a full FOLLOW_RANGE halo.
         if (mob.distanceToSqr(target) > MAX_TARGET_DISTANCE_SQUARED) return
+        val budget = budgets.getOrPut(level) { HuntQueryBudget(4) }
+        if (!budget.hasRoom(now)) {
+            nextAttempt = huntRetryAfterBudgetDenial(now)
+            return
+        }
         // Hunting is not target acquisition: short native FOLLOW_RANGE values must
         // not prevent an already-assigned hunter from seeing a loaded detour.
         val searchRange = listOf(32, 24, 16, 8, 4).firstOrNull { candidateRange ->
             LoadedSpawnChecks.loadedRectangle(level, mob.blockPosition(), mob.blockPosition(), candidateRange + 8)
         } ?: return
-        if (!budget(level, now)) return
-        val index = if (stuck || failures > 0) candidate else 0
+        val index = probes.choice(stuck, failures)
         // A short loaded search can stop at a wall before seeing its opening. Merely
         // querying points on the far side repeats that failure. Probe along the near
         // side instead; a reachable detour is useful even if it initially moves away.
@@ -76,42 +79,35 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
             failedAttempt(now, index)
             return
         }
+        if (!budget.consume(now)) {
+            nextAttempt = huntRetryAfterBudgetDenial(now)
+            return
+        }
         // createPath otherwise reuses an unfinished path to the same destination.
         if (stuck) mob.navigation.stop()
         val path = mob.navigation.createPath(pos, 0, searchRange)
         // A direct partial path may advance a distant hunter. Lateral destinations must
         // be genuinely reachable, and a successful side is retained rather than oscillating.
         val end = path?.endNode
-        val advances = !detouring && index == 0 && end != null &&
-            target.distanceToSqr(end.x + 0.5, end.y.toDouble(), end.z + 0.5) + 1.0 < mob.distanceToSqr(target)
+        val endpoint = end?.let { BlockPos(it.x, it.y, it.z) }
+        val advances = end != null && probes.partialAdvances(index, endpoint,
+            target.distanceToSqr(end.x + 0.5, end.y.toDouble(), end.z + 0.5), mob.distanceToSqr(target))
         if (path != null && (path.canReach() || advances) && mob.navigation.moveTo(path, 1.0)) {
             destination = target.position()
             failures = 0
-            if (index != 0) {
-                candidate = index
-                detouring = true
-            } else if (path.canReach()) detouring = false
-        } else failedAttempt(now, index)
+            probes.started(index, endpoint, path.canReach())
+            progress.reset() // Each replacement probe gets a fresh displacement window.
+        } else failedAttempt(now, index, endpoint)
     }
 
-    private fun failedAttempt(now: Long, index: Int) {
-        // A closer partial endpoint must not undo a successful lateral detour.
-        // Retain that side until a complete direct route exists or the side fails.
-        if (!(index == 0 && detouring && candidate != 0)) candidate = (index + 1) % 3
+    private fun failedAttempt(now: Long, index: Int, endpoint: BlockPos? = null) {
+        probes.failed(index, endpoint)
         failures = (failures + 1).coerceAtMost(5)
         nextAttempt = now + 20L * failures + Math.floorMod(mob.id, 7)
     }
 
     companion object {
         const val MAX_TARGET_DISTANCE_SQUARED = 96.0 * 96.0
-        private data class Budget(var tick: Long, var queries: Int)
-        private val budgets = WeakHashMap<ServerLevel, Budget>()
-        private fun budget(level: ServerLevel, now: Long): Boolean {
-            val budget = budgets.getOrPut(level) { Budget(now, 0) }
-            if (budget.tick != now) { budget.tick = now; budget.queries = 0 }
-            if (budget.queries >= 4) return false
-            budget.queries++
-            return true
-        }
+        private val budgets = WeakHashMap<ServerLevel, HuntQueryBudget>()
     }
 }

@@ -4,6 +4,7 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability
 import net.minecraft.core.BlockPos
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
+import net.minecraft.tags.BlockTags
 import net.minecraft.world.level.levelgen.Heightmap
 import kotlin.math.abs
 
@@ -49,9 +50,12 @@ internal object LoadedSpawnChecks {
         val floor = body.below()
         val floorState = level.getBlockState(floor)
         return floorState.fluidState.isEmpty && floorState.isSolidRender(level, floor) &&
-            level.getFluidState(body).isEmpty && level.getFluidState(body.above()).isEmpty &&
-            level.getBlockState(body).getCollisionShape(level, body).isEmpty &&
-            level.getBlockState(body.above()).getCollisionShape(level, body.above()).isEmpty
+            clearSpawnSpace(level, body) && clearSpawnSpace(level, body.above())
+    }
+
+    fun clearSpawnSpace(level: ServerLevel, pos: BlockPos): Boolean {
+        val state = level.getBlockState(pos)
+        return !state.`is`(BlockTags.FIRE) && state.fluidState.isEmpty && state.getCollisionShape(level, pos).isEmpty
     }
 
     fun loadedRectangle(level: ServerLevel, first: BlockPos, second: BlockPos, margin: Int = 6): Boolean {

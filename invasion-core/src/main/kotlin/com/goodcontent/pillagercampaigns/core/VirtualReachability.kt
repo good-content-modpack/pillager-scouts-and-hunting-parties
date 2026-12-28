@@ -37,6 +37,10 @@ class VirtualReachability(
     private val frontier = PriorityQueue(compareBy<Node> { it.distance.toLong() + it.estimate }
         .thenBy { it.estimate }.thenBy { it.order })
     private val best = HashMap<Point, Int>()
+    private data class Expansion(val node: Node, var nextNeighbor: Int = 0)
+    private var expansion: Expansion? = null
+    internal var pollsLastSlice = 0
+        private set
     private var nextOrder = 0L
     private var started = false
     private var incomplete = false
@@ -51,6 +55,7 @@ class VirtualReachability(
     /** Yield on pending terrain or the per-slice budget. Never block for terrain I/O. */
     fun advance(sliceExpansions: Int): Result {
         require(sliceExpansions > 0)
+        pollsLastSlice = 0
         if (result != Result.Running) return result
         if (!started) {
             if (origin !in bounds) return finish(Result.Unknown(UnknownReason.TERRAIN_OR_BOUNDARY))
@@ -64,27 +69,38 @@ class VirtualReachability(
         }
         var slice = 0
         while (slice < sliceExpansions) {
-            val node = frontier.poll() ?: return finish(if (incomplete)
-                Result.Unknown(UnknownReason.TERRAIN_OR_BOUNDARY) else Result.Unreachable)
-            if (best[node.point] != node.distance) continue
-            if (isGoal(node.point)) {
-                if (retainWitness) witness = generateSequence(node) { it.parent }.map { it.point }.toList().asReversed()
-                return finish(Result.Reachable(node.point))
+            var current = expansion
+            if (current == null) {
+                // Stale heap entries still cost work. Count them even if no node expands.
+                if (pollsLastSlice == sliceExpansions) return result
+                pollsLastSlice++
+                val node = frontier.poll() ?: return finish(if (incomplete)
+                    Result.Unknown(UnknownReason.TERRAIN_OR_BOUNDARY) else Result.Unreachable)
+                if (best[node.point] != node.distance) continue
+                if (isGoal(node.point)) {
+                    if (retainWitness) witness = generateSequence(node) { it.parent }.map { it.point }.toList().asReversed()
+                    return finish(Result.Reachable(node.point))
+                }
+                if (expanded == maximumExpansions) return finish(Result.Unknown(UnknownReason.SEARCH_BUDGET))
+                current = Expansion(node)
+                expansion = current
             }
-            if (expanded == maximumExpansions) return finish(Result.Unknown(UnknownReason.SEARCH_BUDGET))
-            for ((dx, dz) in CARDINALS) for (dy in HEIGHT_STEPS) {
+            val node = current.node
+            while (current.nextNeighbor < CARDINALS.size * HEIGHT_STEPS.size) {
+                val (dx, dz) = CARDINALS[current.nextNeighbor / HEIGHT_STEPS.size]
+                val dy = HEIGHT_STEPS[current.nextNeighbor % HEIGHT_STEPS.size]
                 val destination = node.point.offset(dx, dy, dz)
-                if ((best[destination] ?: Int.MAX_VALUE) <= node.distance + 1) continue
-                when (step(node.point, destination)) {
-                    Check.YES -> if (destination in bounds) add(destination, node.distance + 1, node) else incomplete = true
-                    Check.NO -> Unit
-                    Check.UNKNOWN -> incomplete = true
-                    Check.PENDING -> {
-                        frontier += node
-                        return result
+                if ((best[destination] ?: Int.MAX_VALUE) > node.distance + 1) {
+                    when (step(node.point, destination)) {
+                        Check.YES -> if (destination in bounds) add(destination, node.distance + 1, node) else incomplete = true
+                        Check.NO -> Unit
+                        Check.UNKNOWN -> incomplete = true
+                        Check.PENDING -> return result // Finish this node before a successor can consume the budget.
                     }
                 }
+                current.nextNeighbor++
             }
+            expansion = null
             expanded++
             slice++
         }
@@ -124,6 +140,7 @@ class VirtualReachability(
 
     private fun finish(value: Result): Result {
         result = value
+        expansion = null
         frontier.clear()
         best.clear()
         return result
@@ -168,6 +185,17 @@ class VirtualReachability(
             return witness.firstOrNull { point ->
                 maxOf(abs(point.x - target.x), abs(point.z - target.z)) in band && eligible(point)
             }
+        }
+
+        /** Prove the short tail to a moved target using caller-supplied live terrain only. */
+        fun connectedEndpoint(from: Point, to: Point, y: IntRange, terrain: (Point) -> Cell): Boolean {
+            if (from == to) return true // The caller already revalidates the original witness.
+            val margin = 3
+            val bounds = Bounds(minOf(from.x, to.x) - margin .. maxOf(from.x, to.x) + margin,
+                y, minOf(from.z, to.z) - margin .. maxOf(from.z, to.z) + margin)
+            val budget = 192
+            val search = VirtualReachability(from, bounds, { it == to }, { it.lowerBoundTo(to) }, budget, terrain)
+            return search.advance(budget + 1) is Result.Reachable
         }
 
         private val CARDINALS = listOf(1 to 0, 0 to 1, -1 to 0, 0 to -1)

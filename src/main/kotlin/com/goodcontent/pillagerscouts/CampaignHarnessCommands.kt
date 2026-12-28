@@ -13,11 +13,26 @@ import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
 import net.minecraft.commands.arguments.EntityArgument
 import net.minecraft.network.chat.Component
+import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.GameType
+import java.util.UUID
+import java.util.WeakHashMap
 
 object CampaignHarnessCommands {
     private const val ENABLED_PROPERTY = "pillager_scouts.harness"
+    private val protectedRuns = WeakHashMap<MinecraftServer, MutableMap<UUID, String>>()
+
+    fun forgetProtection(player: ServerPlayer) { protectedRuns[player.server]?.remove(player.uuid) }
+    fun forgetProtection(server: MinecraftServer) { protectedRuns.remove(server) }
+
+    fun isProtected(player: ServerPlayer): Boolean {
+        val run = protectedRuns[player.server]?.get(player.uuid) ?: return false
+        if (enabled() && PillagerCampaignsConfig.enabled.get() && player.gameMode.gameModeForPlayer == GameType.SURVIVAL &&
+            PillagerWorldData.get(player.server).activeInvasionIdFor(player.uuid.toString()) == run) return true
+        forgetProtection(player)
+        return false
+    }
 
     fun enabled(): Boolean = java.lang.Boolean.getBoolean(ENABLED_PROPERTY)
 
@@ -58,8 +73,8 @@ object CampaignHarnessCommands {
             DirectorCommand.Force(player.uuid.toString(), kind, expediteTravel = true, intensity = intensity),
         ), playersOverride = listOf(observation))
         val invasion = invasionFor(player)
-        if (invasion == null) {
-            source.sendFailure(Component.literal("Harness could not create a campaign for the target player"))
+        if (invasion?.kind != kind) {
+            source.sendFailure(Component.literal("Harness could not create the requested campaign kind for the target player"))
             return 0
         }
         PillagerCampaignsEvents.advance(source.server, 0L, playersOverride = listOf(observation))
@@ -78,19 +93,40 @@ object CampaignHarnessCommands {
         }
         val wave = invasion.waves[invasion.currentWave]
         val snapshot = PillagerWorldData.get(source.server).snapshot()
-        if (invasion.phase != InvasionPhase.ACTIVE || wave.materializedMembers < wave.members.size ||
-            snapshot.pendingEffects.values.any { it.invasionId == invasion.invasionId }) {
+        if (invasion.phase != InvasionPhase.ACTIVE || invasion.pillageUntilTick != null ||
+            wave.materializedMembers < wave.members.size || snapshot.pendingEffects.values.any { it.invasionId == invasion.invasionId }) {
             source.sendFailure(Component.literal("Current assault wave must be fully materialized with no pending effects"))
             return 0
         }
-        InvasionRuntime.liveMembers(source.server, invasion.invasionId)
-            .filter { it.persistentData.getInt(InvasionRuntime.WAVE_TAG) == invasion.currentWave }
-            .forEach { it.discard() }
+        if (invasion.currentWave == invasion.waves.lastIndex &&
+            invasion.waves.take(invasion.currentWave).any { prior -> prior.members.any { it.memberId !in invasion.defeatedMemberIds } }) {
+            source.sendFailure(Component.literal("Earlier wave survivors must be defeated before the final wave can resolve"))
+            return 0
+        }
+        val undefeated = wave.members.map { it.memberId }.filterNot { it in invasion.defeatedMemberIds }.toSet()
+        val loaded = InvasionRuntime.liveMembers(source.server, invasion.invasionId).filter { mob ->
+            mob.isAlive && mob.persistentData.getInt(InvasionRuntime.WAVE_TAG) == invasion.currentWave &&
+                InvasionRuntime.memberId(mob) in undefeated &&
+                invasion.acceptsMaterializedEntity(InvasionRuntime.memberId(mob), mob.stringUUID)
+        }
+        if (loaded.size != undefeated.size || loaded.map(InvasionRuntime::memberId).toSet() != undefeated) {
+            source.sendFailure(Component.literal("All remaining current-wave members must be loaded and uniquely identified"))
+            return 0
+        }
+        val participants = source.server.playerList.players.filter { it.uuid.toString() in invasion.participantPlayerIds }
+            .map(PillagerCampaignsEvents::observePlayer)
+        loaded.forEach { it.discard() }
         PillagerCampaignsEvents.advance(
             source.server, 0L,
-            injectedDefeats = wave.members.map { MemberDefeatObservation(invasion.invasionId, it.memberId) },
+            injectedDefeats = undefeated.map { MemberDefeatObservation(invasion.invasionId, it) },
+            playersOverride = participants,
+            effectScope = { it.invasionId == invasion.invasionId },
         )
         val after = invasionFor(player)
+        if (after != null && (after.invasionId != invasion.invasionId || after.currentWave <= invasion.currentWave)) {
+            source.sendFailure(Component.literal("Director did not advance the current assault wave"))
+            return 0
+        }
         val message = if (after == null) {
             "Harness completed assault for ${player.scoreboardName}"
         } else {
@@ -105,12 +141,13 @@ object CampaignHarnessCommands {
             source.sendFailure(Component.literal("Harness target must be a living Survival player before protection is enabled"))
             return 0
         }
-        player.getAbilities().invulnerable = true
-        player.onUpdateAbilities()
-        source.sendSuccess({ Component.literal(
-            "Protected ${player.scoreboardName} gamemode=${player.gameMode.gameModeForPlayer.name.lowercase()}" +
-                " invulnerable=${player.getAbilities().invulnerable}",
-        ) }, true)
+        val invasion = invasionFor(player)
+        if (invasion == null || invasion.pillageUntilTick != null) {
+            source.sendFailure(Component.literal("Harness protection requires a living participant in an active campaign"))
+            return 0
+        }
+        protectedRuns.getOrPut(player.server) { mutableMapOf() }[player.uuid] = invasion.invasionId
+        source.sendSuccess({ Component.literal("Protected ${player.scoreboardName} for this harness campaign only") }, true)
         return Command.SINGLE_SUCCESS
     }
 

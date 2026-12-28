@@ -22,6 +22,9 @@ internal data class CampaignTconLoadout(
 )
 
 internal object CampaignTconLoadoutPolicy {
+    // Mob subtracts a Looting multiplier from its random roll. Zero is not a
+    // no-drop flag; this finite value is below every result for an Int Looting level.
+    const val ISSUED_WEAPON_DROP_CHANCE = -Float.MAX_VALUE
     private val loadouts = listOf(
         CampaignTconLoadout("minecraft:pillager", "tconstruct:crossbow", CampaignWeaponStyle.CROSSBOW),
         CampaignTconLoadout("minecraft:vindicator", "tconstruct:cleaver", CampaignWeaponStyle.CLEAVER),
@@ -57,7 +60,8 @@ internal object CampaignTconLoadouts {
     fun equip(mob: Mob, loadout: CampaignTconLoadout, weapon: ItemStack) {
         mob.setItemSlot(EquipmentSlot.MAINHAND, weapon)
         mob.setCanPickUpLoot(false)
-        EquipmentSlot.values().forEach { slot -> mob.setDropChance(slot, loadout.equipmentDropChance) }
+        EquipmentSlot.values().forEach { slot -> mob.setDropChance(slot,
+            if (slot == EquipmentSlot.MAINHAND) CampaignTconLoadoutPolicy.ISSUED_WEAPON_DROP_CHANCE else loadout.equipmentDropChance) }
     }
 }
 

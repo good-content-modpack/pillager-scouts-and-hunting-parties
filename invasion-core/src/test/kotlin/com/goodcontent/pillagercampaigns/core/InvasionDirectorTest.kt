@@ -86,6 +86,57 @@ class InvasionDirectorTest {
         assertTrue(retiring.effects.any { it.kind == EffectKind.RETIRE })
     }
 
+    @Test fun `failed retirement can be retried after restoring the pending effect`() {
+        val engine = InvasionDirector.create(2, fixedSpec())
+        engine.transition(playerFrame(100))
+        materializeCurrent(engine)
+        val first = engine.transition(playerFrame(80)).effects.single { it.kind == EffectKind.RETIRE }
+        val repeat = engine.transition(DirectorFrame(0, effectResults = listOf(EffectResult(first.effectId, false))))
+            .effects.single { it.kind == EffectKind.RETIRE }
+        assertTrue(first.effectId != repeat.effectId)
+        val restored = InvasionDirector.restore(engine.snapshot(), fixedSpec())
+        assertEquals(InvasionPhase.RETIRING, track(restored).invasion?.phase)
+        restored.transition(DirectorFrame(0, effectResults = listOf(EffectResult(repeat.effectId))))
+        assertNull(track(restored).invasion)
+    }
+
+    @Test fun `policy honors custom scout sizes and extreme intensity without overflow`() {
+        val fixed = rules.copy(scoutMinimumMembers = 7, scoutMaximumMembers = 7)
+        assertEquals(7, EncounterPolicy.memberCount(EncounterKind.SCOUT, 0, 1, fixed))
+        assertEquals(7, EncounterPolicy.memberCount(EncounterKind.SCOUT, fixed.maximumIntensity, 1, fixed))
+        val wide = rules.copy(maximumIntensity = 300_000_000, scoutMinimumMembers = 4, scoutMaximumMembers = 8)
+        assertEquals(6, EncounterPolicy.memberCount(EncounterKind.SCOUT, 150_000_000, 1, wide))
+        assertEquals(8, EncounterPolicy.memberCount(EncounterKind.SCOUT, wide.maximumIntensity, 1, wide))
+        assertEquals(24, EncounterPolicy.memberCount(EncounterKind.ASSAULT, wide.maximumIntensity, 1, wide))
+        assertEquals(wide.scoutGroupCap, EncounterPolicy.memberCount(EncounterKind.SCOUT, wide.maximumIntensity, Int.MAX_VALUE, wide))
+    }
+
+    @Test fun `malformed recruit identifiers and negative population frames are rejected`() {
+        for (id in listOf("minecraft:Bad Mob", "mod:a:b", ":missing", "namespace:")) {
+            assertFailsWith<IllegalArgumentException> {
+                InvasionRuntimeSpec.create(rules, listOf(roster.first(), RecruitSpec(id, 1, 0, RecruitRole.RANGED))).requireValid()
+            }
+        }
+        InvasionRuntimeSpec.create(rules, listOf(roster.first(), RecruitSpec("optional_mod:valid/actor", 1, 0, RecruitRole.RANGED))).requireValid()
+        assertFailsWith<IllegalArgumentException> { DirectorFrame(0, liveCampaignMobs = -1) }
+        assertFailsWith<IllegalArgumentException> { DirectorFrame(0, secondSpawnCount = -1) }
+    }
+
+    @Test fun `forced assault takes priority over an overdue scout for the same player`() {
+        val snapshot = DirectorSnapshot(worldSeed = 13, tracks = linkedMapOf("player" to PlayerPressureTrack(
+            "player", eligibleTicks = 2_000L, nextScoutEligibleTick = 10L, nextAssaultEligibleTick = 8_000L)))
+        val engine = InvasionDirector.restore(snapshot, fixedSpec())
+        engine.transition(DirectorFrame(0, commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT, intensity = 3))))
+        val loaded = InvasionDirector.restore(engine.snapshot(), fixedSpec())
+        loaded.transition(playerFrame(0))
+        val track = track(loaded)
+        val invasion = assertNotNull(track.invasion)
+        assertEquals(EncounterKind.ASSAULT, invasion.kind)
+        assertEquals(3, invasion.intensity)
+        assertEquals(10L, track.nextScoutEligibleTick)
+        assertNull(track.forcedNextEncounter)
+    }
+
     @Test fun `assault warning is tied to arrival and uses three progress-gated waves`() {
         val engine = InvasionDirector.create(3, fixedSpec())
         val forced = engine.transition(DirectorFrame(0, commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))

@@ -1,6 +1,8 @@
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import org.gradle.api.tasks.SourceSetContainer
 import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Properties
 import java.util.UUID
 
@@ -99,14 +101,10 @@ minecraft {
 
 // CI and fresh-release builds provide verified runtime JARs explicitly.
 // Ordinary local builds retain the canonical sibling build/libs convention.
-fun betterContentJar(repository: String, artifact: String): java.io.File {
+fun betterContentJarDirectory(repository: String): java.io.File {
     val directory = providers.environmentVariable("BC_CUSTOM_MOD_JAR_DIR").orNull
     require(directory == null || directory.isNotBlank()) { "BC_CUSTOM_MOD_JAR_DIR must not be blank" }
-    val jar = if (directory == null) file("../$repository/build/libs/$artifact") else file(directory).resolve(artifact)
-    require(jar.isFile) {
-        "Missing Good Content provider $artifact at $jar; prepare BC_CUSTOM_MOD_JAR_DIR or build $repository first"
-    }
-    return jar
+    return if (directory == null) file("../$repository/build/libs") else file(directory)
 }
 
 repositories {
@@ -116,14 +114,14 @@ repositories {
     maven("https://www.cursemaven.com") { content { includeGroup("curse.maven") } }
     ivy {
         name = "downedPlayerRevivalLocal"
-        url = uri(betterContentJar("deaths-door-injuries-and-treatment", "deaths-door-injuries-and-treatment-1.0.0.jar").parentFile)
+        url = uri(betterContentJarDirectory("deaths-door-injuries-and-treatment"))
         patternLayout { artifact("[artifact]-[revision].[ext]") }
         metadataSources { artifact() }
         content { includeModule("goodcontent.local", "deaths-door-injuries-and-treatment") }
     }
     ivy {
         name = "gameplayNoticesLocal"
-        url = uri(betterContentJar("hud-notification-library", "hud-notification-library-1.0.1.jar").parentFile)
+        url = uri(betterContentJarDirectory("hud-notification-library"))
         patternLayout { artifact("[artifact]-[revision].[ext]") }
         metadataSources { artifact() }
         content { includeModule("goodcontent.local", "hud-notification-library") }
@@ -191,6 +189,7 @@ tasks.processResources {
 }
 
 tasks.jar {
+    destinationDirectory = layout.buildDirectory.dir("intermediates/main-jar")
     from("src/compat/resources")
     dependsOn(":invasion-core:classes")
     from(coreMainSourceSet.output)
@@ -290,6 +289,12 @@ tasks.withType<JavaExec>().configureEach {
     }
 }
 
+gradle.taskGraph.whenReady {
+    if (probeSeed != null && allTasks.any { it.project == project && it.name in listOf("runCampaignHarnessServer", "runCampaignHarnessClient") }) {
+        throw GradleException("campaignTestSeed selects a one-shot probe, not the persistent harness. Use runServer for the probe or remove campaignTestSeed for the harness.")
+    }
+}
+
 tasks.register("runCampaignHarnessServer") {
     group = "campaign harness"
     description = "Runs the isolated lightweight authored-roster campaign server."
@@ -302,13 +307,26 @@ tasks.register("runCampaignHarnessClient") {
     dependsOn(tasks.named("runClient"))
 }
 
-val stageRuntimeJar by tasks.registering(Copy::class) {
+val stageRuntimeJar by tasks.registering {
     group = "build"
     description = "Stages the reobfuscated runtime jar into build/libs using the canonical release filename."
-    dependsOn(tasks.named("reobfJar"))
-    from(layout.buildDirectory.file("reobfJar/output.jar"))
-    into(layout.buildDirectory.dir("libs"))
-    rename { "pillager-scouts-and-hunting-parties-${modVersion}.jar" }
+    val reobf = tasks.named<net.minecraftforge.gradle.userdev.tasks.RenameJarInPlace>("reobfJar")
+    dependsOn(reobf)
+    val source = reobf.flatMap { it.input }
+    val output = layout.buildDirectory.file("libs/pillager-scouts-and-hunting-parties-${modVersion}.jar")
+    inputs.file(source)
+    outputs.file(output)
+    doLast {
+        val sourceFile = source.get().asFile
+        check(sourceFile.isFile && sourceFile.length() > 0) { "Missing reobfuscated runtime JAR: $sourceFile" }
+        val target = output.get().asFile.toPath()
+        Files.createDirectories(target.parent)
+        val temporary = Files.createTempFile(target.parent, ".runtime-", ".jar")
+        try {
+            Files.copy(sourceFile.toPath(), temporary, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { Files.deleteIfExists(temporary) }
+    }
 }
 
 tasks.assemble {

@@ -9,6 +9,7 @@ import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.NbtOps
 import net.minecraft.nbt.Tag
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.tags.BlockTags
 import net.minecraft.world.level.BlockGetter
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.block.Block
@@ -25,12 +26,10 @@ import java.util.concurrent.CompletionException
 
 /** One query's read-only view. Live chunks win; neither source takes a chunk ticket. */
 internal class VirtualCampaignTerrain(private val level: ServerLevel, private val maximumSavedReads: Int) : BlockGetter {
-    init { require(maximumSavedReads >= 0) }
-
-    private val saved = mutableMapOf<Long, CompletableFuture<SavedChunk?>>()
+    private val saved = SavedReadCache<CompletableFuture<SavedChunk?>>(maximumSavedReads)
     private val liveChunkKeys = mutableSetOf<Long>()
     private val cellMemo = mutableMapOf<Point, Cell>()
-    val savedReads: Int get() = saved.size
+    val savedReads: Int get() = saved.submitted
     val liveReads: Int get() = liveChunkKeys.size
 
     /** Live shape lookups stay on the server thread; clear transient data between tick slices. */
@@ -44,7 +43,7 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
         if (isOutsideBuildHeight(pos) || !level.worldBorder.isWithinBounds(pos)) return@getOrPut Cell.OBSTACLE
         try {
             val block = getBlockState(pos)
-            if (!block.fluidState.isEmpty || block.`is`(Blocks.POWDER_SNOW) || block.`is`(Blocks.CACTUS) ||
+            if (!block.fluidState.isEmpty || block.`is`(BlockTags.FIRE) || block.`is`(Blocks.POWDER_SNOW) || block.`is`(Blocks.CACTUS) ||
                 block.`is`(Blocks.MAGMA_BLOCK) || block.`is`(Blocks.CAMPFIRE) || block.`is`(Blocks.SOUL_CAMPFIRE)) {
                 return@getOrPut Cell.OBSTACLE
             }
@@ -62,7 +61,7 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
         }
     }
 
-    fun invalidate(pos: ChunkPos) { saved.remove(pos.toLong()) }
+    fun invalidate(pos: ChunkPos) { saved.invalidate(pos.toLong()) }
 
     /** Request all witness columns without blocking; collision shapes may request extra neighbors. */
     fun prefetch(path: List<Point>) {
@@ -88,13 +87,11 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
             liveChunkKeys += key
             return live.getBlockState(pos)
         }
-        val future = saved[key] ?: run {
-            if (saved.size >= maximumSavedReads) throw MissingTerrain
+        val future = saved.getOrRead(key) {
             val chunk = ChunkPos(chunkX, chunkZ)
             level.chunkSource.chunkMap.read(chunk)
                 .thenApplyAsync { tag -> tag.orElse(null)?.let { SavedChunk.decode(chunk, it) } }
-                .also { saved[key] = it }
-        }
+        } ?: throw MissingTerrain
         if (!future.isDone) throw AwaitingChunk
         val stored = try { future.getNow(null) } catch (_: CompletionException) { null }
         return stored?.block(pos) ?: throw MissingTerrain

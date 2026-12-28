@@ -28,6 +28,13 @@ class CampaignTconLoadoutPolicyTest {
         assertEquals(2, errors.size)
     }
 
+    @Test fun `even a zero native roll with Looting cannot produce the issued weapon`() {
+        for (looting in listOf(0, 3, Int.MAX_VALUE)) {
+            val minimumRoll = 0.0f - looting * 0.01f
+            kotlin.test.assertFalse(minimumRoll < CampaignTconLoadoutPolicy.ISSUED_WEAPON_DROP_CHANCE)
+        }
+    }
+
     @Test fun `only configured campaign archetypes receive bounded-drop loadouts`() {
         for (entityId in listOf("minecraft:pillager", "minecraft:vindicator")) {
             assertEquals(0.0f, CampaignTconLoadoutPolicy.forEntity(entityId)?.equipmentDropChance)
