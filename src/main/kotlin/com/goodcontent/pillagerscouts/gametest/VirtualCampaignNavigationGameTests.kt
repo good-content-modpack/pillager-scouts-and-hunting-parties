@@ -73,6 +73,11 @@ object VirtualCampaignNavigationGameTests {
         val end = start.offset(dx = distance)
         strip.forEach { release(helper, it) }
         awaitUnloaded(helper, strip) {
+            // Unloaded does not imply persisted. Drain the fixture's queued
+            // region writes before starting the 39-column saved-only probe.
+            // The query itself remains asynchronous and takes no tickets.
+            helper.level.chunkSource.chunkMap.flushWorker()
+            assertResidency(helper, emptyList(), strip)
             probe(helper, "saved-600", start, end, Result.Reachable(end), 64, 4_096,
                 emptyList(), strip, expectedSavedReads = strip.size, expectedLiveReads = 0, done = helper::succeed)
         }

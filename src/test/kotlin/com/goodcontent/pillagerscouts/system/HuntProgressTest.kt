@@ -18,6 +18,32 @@ class HuntProgressTest {
         assertFalse(probes.partialAdvances(1, "beyond opening", 12.0, 30.0))
     }
 
+    @Test fun `idle after a completed side probe does not reverse the detour`() {
+        val probes = HuntProbeState<Int>()
+        probes.started(0, 6, false)
+        assertEquals(1, probes.choice(true, 0, 6))
+        probes.started(1, 14, true)
+        assertEquals(0, probes.choice(true, 0, 14))
+        assertFalse(probes.partialAdvances(0, 6, 49.0, 113.0))
+        probes.failed(0, 6)
+        assertEquals(1, probes.choice(true, 1, 14))
+        probes.started(1, 22, true)
+        assertEquals(2, probes.choice(true, 0, 14))
+    }
+
+    @Test fun `normally finished partial path cannot undo a lateral detour`() {
+        val probes = HuntProbeState<String>()
+        probes.started(0, "second wall", false)
+        assertEquals(0, probes.choice(false, 0))
+        // No new path from the wall; a null path carries no endpoint.
+        probes.failed(0, null)
+        probes.started(1, "along wall", true)
+        assertFalse(probes.partialAdvances(0, "second wall", 49.0, 113.0))
+        assertTrue(probes.partialAdvances(0, "opening", 36.0, 113.0))
+        probes.started(0, "target", true)
+        assertTrue(probes.partialAdvances(0, "second wall", 49.0, 113.0))
+    }
+
     @Test fun `denied hunters retry before successful hunters cooldown expires`() {
         val due = LongArray(9) { 70L }
         val served = mutableSetOf<Int>()

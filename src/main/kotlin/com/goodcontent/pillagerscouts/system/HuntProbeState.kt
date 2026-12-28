@@ -6,17 +6,27 @@ internal class HuntProbeState<T> {
     private var issued: Pair<Int, T?>? = null
     private var blockedDirect: T? = null
 
-    fun choice(stalled: Boolean, failures: Int): Int {
-        if (stalled) issued?.let { (index, endpoint) ->
-            failed(index, endpoint)
-            issued = null
+    fun choice(stalled: Boolean, failures: Int, position: T? = null): Int {
+        issued?.let { (index, endpoint) ->
+            // MOVE can return to native combat long enough for the idle window
+            // to expire at a successful detour. Recheck the target from there
+            // instead of interpreting arrival as a failed probe and reversing.
+            if (index != 0 && endpoint != null && position == endpoint) {
+                next = 0
+                issued = null
+            } else if (stalled) {
+                failed(index, endpoint)
+                issued = null
+            }
         }
         return if (stalled || failures > 0) next else 0
     }
 
     fun started(index: Int, endpoint: T?, complete: Boolean) {
         issued = index to endpoint
-        if (index == 0 && complete) blockedDirect = null
+        // A partial path can finish normally at the wall, without ever stalling.
+        // Don't undo the next lateral detour by walking back to that same endpoint.
+        if (index == 0) blockedDirect = if (complete) null else endpoint
     }
 
     fun failed(index: Int, endpoint: T?) {

@@ -53,7 +53,7 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
         val searchRange = listOf(32, 24, 16, 8, 4).firstOrNull { candidateRange ->
             LoadedSpawnChecks.loadedRectangle(level, mob.blockPosition(), mob.blockPosition(), candidateRange + 8)
         } ?: return
-        val index = probes.choice(stuck, failures)
+        val index = probes.choice(stuck, failures, mob.blockPosition())
         // A short loaded search can stop at a wall before seeing its opening. Merely
         // querying points on the far side repeats that failure. Probe along the near
         // side instead; a reachable detour is useful even if it initially moves away.
