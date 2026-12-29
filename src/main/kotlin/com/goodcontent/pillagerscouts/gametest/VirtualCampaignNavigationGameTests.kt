@@ -9,9 +9,10 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability.UnknownReason
 import com.goodcontent.pillagerscouts.system.VirtualCampaignTerrain
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.gametest.framework.AfterBatch
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
-import net.minecraft.server.level.TicketType
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.FenceGateBlock
@@ -22,7 +23,16 @@ import net.minecraftforge.gametest.PrefixGameTestTemplate
 @GameTestHolder(PillagerCampaignsMod.MOD_ID)
 @PrefixGameTestTemplate(false)
 object VirtualCampaignNavigationGameTests {
-    private val ticket = TicketType.create("virtual_navigation_fixture", compareBy<ChunkPos>({ it.x }, { it.z }))
+    private val tickets = FixtureTickets("virtual_navigation_fixture", 0)
+
+    // Normal releases must still happen before each unloaded probe. These cover failure and timeout.
+    @JvmStatic
+    @AfterBatch(batch = "virtual_navigation_tunnel")
+    fun releaseTunnelTickets(level: ServerLevel) = tickets.releaseAll(level)
+
+    @JvmStatic
+    @AfterBatch(batch = "virtual_navigation_distance")
+    fun releaseStripTickets(level: ServerLevel) = tickets.releaseAll(level)
 
     @JvmStatic
     @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena",
@@ -73,11 +83,6 @@ object VirtualCampaignNavigationGameTests {
         val end = start.offset(dx = distance)
         strip.forEach { release(helper, it) }
         awaitUnloaded(helper, strip) {
-            // Unloaded does not imply persisted. Drain the fixture's queued
-            // region writes before starting the 39-column saved-only probe.
-            // The query itself remains asynchronous and takes no tickets.
-            helper.level.chunkSource.chunkMap.flushWorker()
-            assertResidency(helper, emptyList(), strip)
             probe(helper, "saved-600", start, end, Result.Reachable(end), 64, 4_096,
                 emptyList(), strip, expectedSavedReads = strip.size, expectedLiveReads = 0, done = helper::succeed)
         }
@@ -160,15 +165,19 @@ object VirtualCampaignNavigationGameTests {
     }
 
     private fun hold(helper: GameTestHelper, pos: ChunkPos) {
-        helper.level.chunkSource.addRegionTicket(ticket, pos, 0, pos)
+        tickets.hold(helper.level, pos)
         helper.level.getChunk(pos.x, pos.z)
     }
 
-    private fun release(helper: GameTestHelper, pos: ChunkPos) = helper.level.chunkSource.removeRegionTicket(ticket, pos, 0, pos)
+    private fun release(helper: GameTestHelper, pos: ChunkPos) = tickets.release(helper.level, pos)
 
     private fun awaitUnloaded(helper: GameTestHelper, expected: List<ChunkPos>, ready: () -> Unit) {
         // Give the actual unload/save work time to complete; queries never take the fixture's tickets.
         helper.runAfterDelay(160) {
+            assertResidency(helper, emptyList(), expected)
+            // Unloaded does not imply persisted. Drain queued fixture writes for mixed and
+            // saved tunnels as well as the long strip, outside the asynchronous queries.
+            helper.level.chunkSource.chunkMap.flushWorker()
             assertResidency(helper, emptyList(), expected)
             ready()
         }

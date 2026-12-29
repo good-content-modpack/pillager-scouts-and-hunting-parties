@@ -16,10 +16,12 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability
 import com.goodcontent.pillagercampaigns.core.VirtualReachability.Point
 import com.goodcontent.pillagerscouts.data.PillagerWorldData
 import net.minecraft.core.BlockPos
+import net.minecraft.gametest.framework.AfterBatch
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
 import net.minecraft.network.Connection
 import net.minecraft.network.protocol.PacketFlow
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.Difficulty
 import net.minecraft.world.entity.EntityType
@@ -874,6 +876,12 @@ object PillagerCampaignsGameTests {
         helper.succeed()
     }
 
+    private val arenaTickets = FixtureTickets("campaign_concurrent_fixture", 2)
+
+    @JvmStatic
+    @AfterBatch(batch = "campaign_concurrent")
+    fun releaseArenaTickets(level: ServerLevel) = arenaTickets.releaseAll(level)
+
     @JvmStatic
     @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena", batch = "campaign_concurrent", timeoutTicks = 200)
     fun threeSeparatedEncountersRetryAndRemainConcurrent(helper: GameTestHelper) {
@@ -882,7 +890,7 @@ object PillagerCampaignsGameTests {
         val tickets = bases.flatMap { base ->
             listOf(base, base.offset(14, 0, 0), base.offset(0, 0, 14), base.offset(14, 0, 14)).map(::ChunkPos)
         }.distinct()
-        tickets.forEach { helper.level.chunkSource.addRegionTicket(TicketType.FORCED, it, 2, it) }
+        tickets.forEach { arenaTickets.hold(helper.level, it) }
         val players = bases.mapIndexed { index, base ->
             buildSurface(helper, base)
             for (z in 6..8) for (y in 0..1)
@@ -954,7 +962,7 @@ object PillagerCampaignsGameTests {
                     "targets=${members.map { it.target?.uuid }},expected=${target.uuid}")
         }
         retried.forEach { InvasionRuntime.retire(helper.level.server, it.invasionId) }
-        tickets.forEach { helper.level.chunkSource.removeRegionTicket(TicketType.FORCED, it, 2, it) }
+        arenaTickets.releaseAll(helper.level)
         }.thenSucceed()
     }
 
