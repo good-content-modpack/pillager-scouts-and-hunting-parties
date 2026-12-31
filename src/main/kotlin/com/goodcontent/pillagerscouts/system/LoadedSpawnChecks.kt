@@ -4,7 +4,6 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability
 import net.minecraft.core.BlockPos
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
-import net.minecraft.tags.BlockTags
 import net.minecraft.world.level.levelgen.Heightmap
 import kotlin.math.abs
 
@@ -19,44 +18,38 @@ internal object LoadedSpawnChecks {
         return player.blockY >= surfaceY - 8
     }
 
-    fun memberPositions(level: ServerLevel, anchor: BlockPos, count: Int): List<BlockPos> {
-        if (!exactColumn(level, anchor)) return emptyList()
+    fun memberPositions(level: ServerLevel, anchor: BlockPos, count: Int,
+                        fits: (Int, BlockPos) -> Boolean = { _, _ -> true }): List<BlockPos> {
+        val terrain = VirtualCampaignTerrain(level, 0)
         fun BlockPos.point() = VirtualReachability.Point(x, y, z)
+        if (terrain.spawnCell(anchor.point()) != VirtualReachability.Cell.CLEAR) return emptyList()
         val local = VirtualReachability(anchor.point(), VirtualReachability.Bounds(
             anchor.x - PACKET_RADIUS..anchor.x + PACKET_RADIUS, level.minBuildHeight..level.maxBuildHeight - 1,
-            anchor.z - PACKET_RADIUS..anchor.z + PACKET_RADIUS), { false }, { 0 }, 1, VirtualCampaignTerrain(level, 0)::cell)
+            anchor.z - PACKET_RADIUS..anchor.z + PACKET_RADIUS), { false }, { 0 }, 1, terrain::cell)
         val queue = java.util.ArrayDeque<BlockPos>()
         val seen = hashSetOf(anchor.x to anchor.z)
         val positions = mutableListOf<BlockPos>()
         queue += anchor
         while (queue.isNotEmpty() && positions.size < count) {
             val current = queue.removeFirst()
-            positions += current
+            // A recruit can walk through tall grass, but may not materialize inside it.
+            if (terrain.spawnCell(current.point()) == VirtualReachability.Cell.CLEAR && fits(positions.size, current))
+                positions += current
             cardinal.forEach { (dx, dz) ->
                 val key = current.x + dx to current.z + dz
                 if (key in seen || maxOf(abs(key.first - anchor.x), abs(key.second - anchor.z)) > PACKET_RADIUS) return@forEach
                 (1 downTo -2).asSequence().map { dy -> BlockPos(key.first, current.y + dy, key.second) }
                     // Every hop must also work back toward the route anchor. A one-way drop
                     // can otherwise produce an apparently valid recruit trapped below the witness.
-                    .firstOrNull { exactColumn(level, it) && local.allowsRoundTrip(current.point(), it.point()) }
+                    .firstOrNull { local.allowsRoundTrip(current.point(), it.point()) }
                     ?.let { seen.add(key); queue.add(it) }
             }
         }
         return positions.takeIf { it.size == count }.orEmpty()
     }
 
-    private fun exactColumn(level: ServerLevel, body: BlockPos): Boolean {
-        if (level.chunkSource.getChunkNow(body.x shr 4, body.z shr 4) == null) return false
-        val floor = body.below()
-        val floorState = level.getBlockState(floor)
-        return floorState.fluidState.isEmpty && floorState.isSolidRender(level, floor) &&
-            clearSpawnSpace(level, body) && clearSpawnSpace(level, body.above())
-    }
-
-    fun clearSpawnSpace(level: ServerLevel, pos: BlockPos): Boolean {
-        val state = level.getBlockState(pos)
-        return !state.`is`(BlockTags.FIRE) && state.fluidState.isEmpty && state.getCollisionShape(level, pos).isEmpty
-    }
+    fun exactColumn(level: ServerLevel, body: BlockPos): Boolean = VirtualCampaignTerrain(level, 0)
+        .spawnCell(VirtualReachability.Point(body.x, body.y, body.z)) == VirtualReachability.Cell.CLEAR
 
     fun loadedRectangle(level: ServerLevel, first: BlockPos, second: BlockPos, margin: Int = 6): Boolean {
         val minChunkX = (minOf(first.x, second.x) - margin) shr 4

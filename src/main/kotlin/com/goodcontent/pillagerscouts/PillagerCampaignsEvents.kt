@@ -3,6 +3,7 @@ package com.goodcontent.pillagerscouts
 import com.goodcontent.pillagerscouts.core.*
 import com.goodcontent.pillagerscouts.data.PillagerWorldData
 import com.goodcontent.pillagerscouts.system.InvasionRoster
+import com.goodcontent.pillagerscouts.system.IncursionCombat
 import com.goodcontent.pillagerscouts.system.InvasionRuntime
 import com.goodcontent.pillagerscouts.system.LoadedSpawnChecks
 import com.goodcontent.pillagerscouts.system.InjuryCompat
@@ -53,7 +54,7 @@ object PillagerCampaignsEvents {
         if (PillagerCampaignsConfig.disableVanillaPatrolSpawning.get()) {
             event.server.gameRules.getRule(GameRules.RULE_DO_PATROL_SPAWNING).set(false, event.server)
         }
-        PillagerWorldData.get(event.server).attach(InvasionRoster.runtimeSpec(event.server), event.server.overworld())
+        PillagerWorldData.get(event.server).attach(InvasionRoster.runtimeSpec(event.server))
         nextStrategicRouteAttempt.clear()
         VirtualCampaignRouting.clear()
     }
@@ -148,6 +149,7 @@ object PillagerCampaignsEvents {
             elapsedTicks = elapsedTicks,
             players = players,
             strategicRoutes = routes(server, players, tracks, spec.rules),
+            deploymentTriggers = deploymentTriggers(server, players, tracks),
             memberDefeats = combat?.memberDefeats.orEmpty() + injectedDefeats,
             combat = combat?.combat.orEmpty(),
             targetDeaths = combat?.targetDeaths.orEmpty(),
@@ -159,7 +161,39 @@ object PillagerCampaignsEvents {
         InvasionRuntime.execute(server, transition.effects.filter(effectScope), spec.rules) { results ->
             data.transition(DirectorFrame(0L, effectResults = results), spec)
         }
+        for (event in transition.events) {
+            val withdrawing = event.type == "withdrawal"
+            if (!withdrawing && !(event.type == "resolved" && event.detail == "cleared")) continue
+            val prior = tracks.firstNotNullOfOrNull { it.invasion?.takeIf { old -> old.invasionId == event.subjectId } } ?: continue
+            if (prior.hunt?.withdrawing != true) InvasionRuntime.victory(server, prior, withdrawing)
+        }
         return transition
+    }
+
+    /** A loaded chunk alone is not an ambush trigger (spawn chunks, other tickets, spectators).
+     * Use simulation distance, not client tracking/view distance or a separate attack radius. */
+    private fun deploymentTriggers(server: MinecraftServer, players: List<PlayerObservation>,
+                                   tracks: Collection<PlayerPressureTrack>): Map<String, String> {
+        val level = server.overworld()
+        val eligible = players.filter { it.eligible && it.physicallyAvailable && it.surfaceEligible }.mapTo(hashSetOf()) { it.playerId }
+        val occupied = tracks.associate { it.playerId to (it.invasion?.invasionId ?: it.joinedInvasionId) }
+        val result = linkedMapOf<String, String>()
+        for (invasion in tracks.mapNotNull { it.invasion }.sortedBy { it.waitingSince ?: Long.MAX_VALUE }) {
+            val site = invasion.deployment ?: continue
+            if (invasion.phase == InvasionPhase.RETIRING || invasion.waves.any { it.materializedMembers > 0 }) continue
+            val pos = net.minecraft.core.BlockPos(site.x, site.y, site.z)
+            if (!level.isPositionEntityTicking(pos)) continue
+            val chunk = net.minecraft.world.level.ChunkPos(pos)
+            val candidate = level.players().asSequence().filter { player ->
+                val id = player.stringUUID
+                id in eligible && (occupied[id] == null || occupied[id] == invasion.invasionId) &&
+                    player.chunkPosition().getChessboardDistance(chunk) <= server.playerList.simulationDistance
+            }.minWithOrNull(compareBy<ServerPlayer> { it.stringUUID != invasion.ambushTarget }
+                .thenBy { it.stringUUID != invasion.targetPlayerId }
+                .thenBy { it.distanceToSqr(site.x + 0.5, site.y.toDouble(), site.z + 0.5) }.thenBy { it.stringUUID })
+            if (candidate != null) result[invasion.invasionId] = candidate.stringUUID
+        }
+        return result
     }
 
     internal fun routes(server: MinecraftServer, players: List<PlayerObservation>, tracks: Collection<PlayerPressureTrack>,
@@ -168,25 +202,34 @@ object PillagerCampaignsEvents {
         val playersById = players.associateBy(PlayerObservation::playerId)
         return tracks.mapNotNull { track ->
             val invasion = track.invasion?.takeIf { it.phase == InvasionPhase.APPROACHING } ?: return@mapNotNull null
-            if (players.none { it.playerId in invasion.participantPlayerIds && it.regionFamiliar && it.physicallyAvailable && it.eligible })
+            val site = invasion.deployment
+            if (site != null && invasion.ambushTarget == null) return@mapNotNull null
+            if (site == null && players.none { it.playerId in invasion.participantPlayerIds && it.regionFamiliar && it.physicallyAvailable && it.eligible })
                 return@mapNotNull null
             val target = invasion.routeTarget ?: return@mapNotNull null
             val localSearchTick = if (invasion.kind == EncounterKind.ASSAULT)
                 (invasion.scheduledArrivalEligibleTick - rules.assaultWarningSurfaceTicks).coerceAtLeast(0L)
             else invasion.scheduledArrivalEligibleTick
-            if (invasion.strategicJourneyTotalMilliBlocks <= 0L ||
+            if (invasion.departureCandidate == null && (invasion.strategicJourneyTotalMilliBlocks <= 0L ||
                 invasion.strategicTravelMilliBlocks < invasion.strategicJourneyTotalMilliBlocks ||
-                invasion.eligibleClock(track.eligibleTicks) < localSearchTick) return@mapNotNull null
+                invasion.eligibleClock(track.eligibleTicks) < localSearchTick)) return@mapNotNull null
             if (invasion.strategicRoute.isNotEmpty() && invasion.strategicFrontier == StrategicFrontier.OPEN)
                 return@mapNotNull null
-            val origin = invasion.strategicOrigin ?: return@mapNotNull null
+            val origin = invasion.strategicOrigin ?: invasion.departureCandidate ?: return@mapNotNull null
             val pursued = InvasionDirector.chooseTarget(invasion, playersById)?.takeIf { it.surfaceEligible }
                 ?: return@mapNotNull null
-            val goal = pursued.position ?: return@mapNotNull null
-            val request = VirtualCampaignRouting.Request(track.playerId, invasion.invasionId, origin, target, pursued.playerId)
+            val goal = site ?: pursued.position ?: return@mapNotNull null
+            val alternate = if (invasion.departureCandidate != null && invasion.departureAttempt % 8 != 7)
+                InvasionDirector.departureCandidate(server.overworld().seed, invasion.invasionId,
+                    invasion.departureAttempt + 1, target, rules).takeUnless { it == origin } else null
+            val request = VirtualCampaignRouting.Request(track.playerId, invasion.invasionId, origin, target, pursued.playerId,
+                candidate = invasion.departureCandidate != null, alternative = alternate,
+                departureBand = rules.strategicOriginMinimumBlocks..rules.strategicOriginMaximumBlocks)
             VirtualCampaignRouting.poll(request)?.let { observation ->
-                val cooldown = when (observation.failureReason) {
-                    "virtual_search_budget", "virtual_witness_budget", "virtual_route_deadline" -> 4L
+                val cooldown = when {
+                    // Postpone after eight failed columns instead of continuously probing unexplored land.
+                    request.candidate && observation.route.isEmpty() && invasion.departureAttempt % 8 == 7 -> 12L
+                    observation.failureReason in setOf("virtual_search_budget", "virtual_witness_budget", "virtual_route_deadline") -> 4L
                     else -> 1L
                 }
                 nextStrategicRouteAttempt[invasion.invasionId] = now + rules.localApproachRetryTicks * cooldown
@@ -194,11 +237,13 @@ object PillagerCampaignsEvents {
             }
             if (VirtualCampaignRouting.busy(request) || !VirtualCampaignRouting.hasCapacity() ||
                 now < nextStrategicRouteAttempt.getOrDefault(invasion.invasionId, Long.MIN_VALUE)) return@mapNotNull null
-            val band = VirtualCampaignRouting.Band(rules.approachMinimumBlocks, rules.approachMaximumBlocks)
+            val band = if (site != null) VirtualCampaignRouting.Band(0, 0)
+                else VirtualCampaignRouting.Band(rules.approachMinimumBlocks, rules.approachMaximumBlocks)
             val wave = invasion.waves[invasion.currentWave]
             val packetSize = minOf(wave.members.size - wave.queuedMembers, 6 * invasion.participantPlayerIds.size,
                 rules.maximumSpawnsPerTick, rules.maximumSpawnsPerSecond).coerceAtLeast(1)
-            VirtualCampaignRouting.enqueue(server.overworld(), request, goal, band, invasion.usedAnchors, packetSize)
+            VirtualCampaignRouting.enqueue(server.overworld(), request, goal, band,
+                if (site == null) invasion.usedAnchors else emptyList(), packetSize)
             null
         }
     }
@@ -260,7 +305,33 @@ object PillagerCampaignsEvents {
     }
 
     @SubscribeEvent
+    fun onTeleport(event: net.minecraftforge.event.entity.EntityTeleportEvent) {
+        val mob = event.entity as? Mob ?: return
+        if (InvasionRuntime.invasionId(mob) != null && IncursionCombat.force(mob) == IncursionForce.ENDERLINGS && event.isCancelable)
+            event.isCanceled = true
+    }
+
+    @SubscribeEvent
+    fun onTarget(event: net.minecraftforge.event.entity.living.LivingChangeTargetEvent) {
+        val mob = event.entity as? Mob ?: return
+        val id = InvasionRuntime.invasionId(mob) ?: return
+        if (IncursionCombat.withdrawing(mob) || InvasionRuntime.invasionId(event.newTarget) == id) event.newTarget = null
+    }
+
+    @SubscribeEvent
+    fun onGrief(event: net.minecraftforge.event.entity.EntityMobGriefingEvent) {
+        if (event.entity is net.minecraft.world.entity.monster.EnderMan && InvasionRuntime.invasionId(event.entity) != null)
+            event.result = net.minecraftforge.eventbus.api.Event.Result.DENY
+    }
+
+    @SubscribeEvent
     fun onHarnessAttack(event: net.minecraftforge.event.entity.living.LivingAttackEvent) {
+        val source = event.source.entity as? Mob
+        val id = InvasionRuntime.invasionId(source)
+        if (source != null && id != null && (IncursionCombat.withdrawing(source) || InvasionRuntime.invasionId(event.entity) == id)) {
+            event.isCanceled = true
+            return
+        }
         val player = event.entity as? ServerPlayer ?: return
         if (!event.source.`is`(net.minecraft.tags.DamageTypeTags.BYPASSES_INVULNERABILITY) &&
             CampaignHarnessCommands.isProtected(player)) event.isCanceled = true
@@ -270,6 +341,9 @@ object PillagerCampaignsEvents {
     fun onLivingHurt(event: LivingHurtEvent) {
         val victimId = InvasionRuntime.invasionId(event.entity)
         val attackerId = InvasionRuntime.invasionId(event.source.entity)
+        val attacker = event.source.directEntity as? Mob
+        if (attackerId != null && attacker != null && IncursionCombat.id(attacker) == IncursionUnit.SKIRMISHER.id)
+            event.amount = 6f
         if (victimId == null && attackerId == null) {
             (event.source.entity as? Mob)?.takeIf { it.target === event.entity }?.let(CampaignHuntGoal::recordAttack)
             return
@@ -279,15 +353,15 @@ object PillagerCampaignsEvents {
         if (data.isReadOnly()) return
         (event.source.entity as? Mob)?.takeIf { it.target === event.entity &&
             (attackerId == null || !data.isQuarantined(attackerId)) }?.let(CampaignHuntGoal::recordAttack)
-        victimId?.takeUnless(data::isQuarantined)?.let { recordCombat(server, data, it) }
-        attackerId?.takeUnless(data::isQuarantined)?.let { recordCombat(server, data, it) }
+        victimId?.takeUnless(data::isQuarantined)?.let { recordCombat(server, data, it, event.source.entity as? ServerPlayer) }
+        attackerId?.takeUnless(data::isQuarantined)?.let { recordCombat(server, data, it, event.entity as? ServerPlayer) }
         (event.entity as? Mob)?.takeIf { victimId != null && !data.isQuarantined(victimId) }
             ?.let { InvasionRuntime.recordScoutHit(it, event.source.entity) }
     }
 
-    private fun recordCombat(server: MinecraftServer, data: PillagerWorldData, id: String) {
+    private fun recordCombat(server: MinecraftServer, data: PillagerWorldData, id: String, player: ServerPlayer?) {
         if (id.startsWith("debug:")) CampaignDebug.combat(id)
-        else if (data.hasInvasion(id)) journal(server).combat(id)
+        else if (data.hasInvasion(id)) journal(server).combat(id, player?.stringUUID)
     }
 
     @SubscribeEvent
@@ -295,13 +369,24 @@ object PillagerCampaignsEvents {
         val mob = event.entity as? Mob ?: return
         val invasion = InvasionRuntime.invasionId(mob) ?: return
         val server = (mob.level() as? net.minecraft.server.level.ServerLevel)?.server ?: return
-        if (!PillagerWorldData.get(server).isQuarantined(invasion)) InvasionRuntime.maintainTarget(mob)
+        if (!PillagerWorldData.get(server).isQuarantined(invasion)) {
+            if (!IncursionCombat.tick(mob, mob.level() as net.minecraft.server.level.ServerLevel, invasion))
+                InvasionRuntime.maintainTarget(mob)
+            if (mob.isAlive && InvasionRuntime.memberId(mob) != null)
+                com.goodcontent.pillagerscouts.system.CampaignTraceBridge.observeMember(mob)
+        }
     }
 
     @SubscribeEvent
     fun onEntityJoin(event: EntityJoinLevelEvent) {
         if (event.level.isClientSide) return
-        ((event.entity as? Projectile)?.owner as? Mob)?.let(CampaignHuntGoal::recordAttack)
+        ((event.entity as? Projectile)?.owner as? Mob)?.let { owner ->
+            if (IncursionCombat.withdrawing(owner) && event.entity !is net.minecraft.world.entity.projectile.ThrownPotion) {
+                event.isCanceled = true
+                return
+            }
+            CampaignHuntGoal.recordAttack(owner)
+        }
         val mob = event.entity as? Mob ?: return
         val invasionId = InvasionRuntime.invasionId(mob) ?: return
         val server = event.level.server ?: return
@@ -404,12 +489,12 @@ object PillagerCampaignsEvents {
         val track = run?.track ?: snapshot.tracks[id]
         val message = if (track == null) "pressure=uninitialized" else buildString {
             val scout = if (run == null) track.nextScoutEligibleTick.toString() else "disabled"
-            append("eligible_ticks=${track.eligibleTicks} next_scout=$scout next_assault=${track.nextAssaultEligibleTick} outcome_adjustment=${track.outcomeAdjustment}")
+            append("eligible_ticks=${track.eligibleTicks} next_scout=$scout next_assault=${track.nextAssaultEligibleTick} assault_intensity=${track.assaultIntensity}")
             (run?.track?.invasion ?: snapshot.invasionFor(id))?.let {
                 val journeyPercent = if (it.strategicJourneyTotalMilliBlocks <= 0L) 0L else
                     (it.strategicTravelMilliBlocks * 100L / it.strategicJourneyTotalMilliBlocks).coerceIn(0L, 100L)
                 append(" warned=${it.warningIssued} arrival_tick=${it.scheduledArrivalEligibleTick} owner=${it.targetPlayerId}")
-                append(" encounter=${it.invasionId} kind=${it.kind.name.lowercase()} phase=${it.phase.name.lowercase()} wave=${it.currentWave + 1}/${it.waves.size} intensity=${it.intensity} members=${it.members.size} virtual_progress=${journeyPercent}% local_approach_ticks=${it.localApproachTicks} route_failure=${it.lastRouteFailure} origin=${it.strategicOrigin} position=${it.strategicPosition} frontier=${it.strategicFrontier.name.lowercase()} route_checked_tick=${it.routeCheckedAtTick}")
+                append(" encounter=${it.invasionId} force=${it.force.name.lowercase()} kind=${it.kind.name.lowercase()} phase=${it.phase.name.lowercase()} wave=${it.currentWave + 1}/${it.waves.size} intensity=${it.intensity} members=${it.members.size} virtual_progress=${journeyPercent}% local_approach_ticks=${it.localApproachTicks} route_failure=${it.lastRouteFailure} origin=${it.strategicOrigin} position=${it.strategicPosition} frontier=${it.strategicFrontier.name.lowercase()} route_checked_tick=${it.routeCheckedAtTick}")
             }
         }
         source.sendSuccess({ Component.literal("$message ${eligibility(player, run)}") }, false)

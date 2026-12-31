@@ -15,6 +15,21 @@ class VirtualReachabilityTest {
     private val goal = Point(5, 1, 0)
     private val bounds = Bounds(-12..800, -8..12, -12..12)
 
+    @Test fun `sliced proof checks the incoming edge and can resume a pending boundary`() {
+        val route = (0..5).map { Point(it, 1, 0) }
+        var gate = Cell.PENDING
+        val search = VirtualReachability(origin, bounds, { it == goal }, { 0 }, 1,
+            { if (it == route[3]) gate else flat(it) })
+        assertEquals(Result.Reachable(route[2]), search.validateRange(route, 0, 3))
+        assertEquals(Result.Running, search.validateRange(route, 3, 6))
+        gate = Cell.CLEAR
+        assertEquals(Result.Reachable(goal), search.validateRange(route, 3, 6))
+        val gap = route.toMutableList().apply { removeAt(2) }
+        assertEquals(Result.Unreachable, search.validateRange(gap, 2, gap.size))
+        gate = Cell.OBSTACLE
+        assertEquals(Result.Unreachable, search.validateRange(route, 3, 6))
+    }
+
     @Test fun `open and sealed covered tunnel use the same three dimensional graph`() {
         assertEquals(Result.Reachable(goal), settle(query { chamber(it, open = true) }))
         assertEquals(Result.Unreachable, settle(query { chamber(it, open = false) }))

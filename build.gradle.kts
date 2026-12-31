@@ -86,7 +86,11 @@ minecraft {
         create("server") {
             workingDirectory(if (probeSeed == null) project.file("run/campaign-harness-server") else probeDirectory)
             if (probeSeed == null) property("pillager_scouts.harness", "true")
-            else property("probe.kind", probeKind)
+            else {
+                property("probe.kind", probeKind)
+                property("probe.empty", providers.gradleProperty("campaignTestEmpty").getOrElse("false"))
+                property("probe.handoff", providers.gradleProperty("campaignTestHandoff").getOrElse("false"))
+            }
             property("mixin.env.remapRefMap", "true")
             property("mixin.env.refMapRemappingFile", file("build/createSrgToMcp/output.srg").absolutePath)
             arg("--nogui")
@@ -166,6 +170,11 @@ dependencies {
     runtimeOnly(files(pillageFixture))
     runtimeOnly(fg.deobf("curse.maven:savage-and-ravage-381736:7115735"))
     runtimeOnly(fg.deobf("curse.maven:blueprint-382216:6408581"))
+    // Exercise the actual pinned regional providers, not just the vanilla fallback roster.
+    runtimeOnly(fg.deobf("curse.maven:rats-323596:5904296"))
+    runtimeOnly(fg.deobf("curse.maven:citadel-331936:7476570"))
+    runtimeOnly(fg.deobf("curse.maven:goety-586095:9943040"))
+    runtimeOnly(fg.deobf("curse.maven:curios-309927:6418456"))
 }
 
 tasks.processResources {

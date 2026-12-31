@@ -22,7 +22,7 @@ class InvasionDirectorTest {
     private val rules = InvasionRules(
         scoutWindowMinTicks = 100, scoutWindowMaxTicks = 100,
         assaultWindowMinTicks = 1_000, assaultWindowMaxTicks = 1_000,
-        assaultWarningSurfaceTicks = 20, deathGraceTicks = 250, timeTierTicks = 1_000,
+        assaultWarningSurfaceTicks = 20, deathGraceTicks = 250,
         waveProgressTimeoutTicks = 50, scoutActiveTicks = 80, assaultActiveTicks = 500,
         activeIdleTicks = 300, targetUnavailableTicks = 40,
         approachMinimumBlocks = 2, approachMaximumBlocks = 4,
@@ -42,6 +42,212 @@ class InvasionDirectorTest {
         RecruitSpec("minecraft:ravager", 8, 5, RecruitRole.ELITE, maximumPerSquad = 1),
     )
     private val spec = InvasionRuntimeSpec.create(rules, roster)
+
+    @Test fun `unproved departures postpone without consuming travel or issuing warnings then dispatch once`() {
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 42), spec, selectDeparture = null)
+        val initial = engine.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
+        assertFalse(initial.events.any { it.type == "assault_dispatched" })
+        for (reason in listOf("virtual_origin_unknown", "no_virtual_route", "virtual_connected_no_spawn_on_witness")) {
+            val state = track(engine).invasion!!
+            val failure = StrategicRouteObservation("player", state.invasionId, state.routeTarget!!, 1, emptyList(), reason)
+            val result = engine.transition(playerFrame(20000, routes = listOf(failure)))
+            assertTrue(result.effects.isEmpty())
+            val next = track(engine).invasion!!
+            assertNull(next.strategicOrigin)
+            assertEquals(0L, next.strategicTravelMilliBlocks)
+            assertFalse(next.warningIssued)
+            assertTrue(next.departureCandidate != state.departureCandidate)
+        }
+        val restored = InvasionDirector.restore(engine.snapshot(), spec, selectDeparture = null)
+        val state = track(restored).invasion!!
+        val target = state.routeTarget!!
+        val actual = state.departureCandidate!!.copy(y = 73)
+        val proof = StrategicRouteObservation("player", state.invasionId, target, 2, listOf(target.copy(x = 4)),
+            provenOrigin = actual, provenGoal = target)
+        val dispatch = restored.transition(playerFrame(0, routes = listOf(proof)))
+        assertEquals(1, dispatch.events.count { it.type == "assault_dispatched" })
+        assertTrue(dispatch.effects.isEmpty())
+        val committed = track(restored).invasion!!
+        assertEquals(actual, committed.strategicOrigin)
+        assertNull(committed.departureCandidate)
+        val wait = committed.scheduledArrivalEligibleTick - committed.encounterEligibleTick!!
+        assertTrue(wait >= 512000 / rules.assaultStrategicMilliBlocksPerTick)
+        assertTrue(restored.transition(playerFrame(wait - rules.assaultWarningSurfaceTicks - 1)).effects.isEmpty())
+        val warning = restored.transition(playerFrame(1)).effects.single { it.kind == EffectKind.WARN }
+        val arrival = restored.transition(playerFrame(rules.assaultWarningSurfaceTicks, results = listOf(EffectResult(warning.effectId, true)))
+            .copy(deploymentTriggers = mapOf(committed.invasionId to "player")))
+        assertTrue(arrival.effects.any { it.kind == EffectKind.MATERIALIZE })
+        assertEquals(actual, track(restored).invasion!!.strategicOrigin)
+    }
+
+    private fun provenAssault(): InvasionDirector {
+        val director = InvasionDirector.restore(DirectorSnapshot(worldSeed = 17), spec, selectDeparture = null)
+        director.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
+        val waiting = track(director).invasion!!
+        val goal = waiting.routeTarget!!
+        director.transition(playerFrame(0, routes = listOf(StrategicRouteObservation("player", waiting.invasionId, goal, 1,
+            listOf(goal.copy(x = 4)), provenOrigin = waiting.departureCandidate, provenGoal = goal))))
+        return director
+    }
+
+    @Test fun `unattended deployment survives reload and targets an unfamiliar visitor only on a real trigger`() {
+        val engine = provenAssault()
+        val planned = track(engine).invasion!!
+        val away = observation("player", 10000).copy(regionFamiliar = false)
+        val departure = engine.transition(DirectorFrame(planned.scheduledArrivalEligibleTick - 20, listOf(away)))
+        val warning = departure.effects.single { it.kind == EffectKind.WARN }
+        assertEquals(planned.deployment, warning.anchor)
+        assertTrue(engine.transition(DirectorFrame(20, effectResults = listOf(EffectResult(warning.effectId)))).effects.isEmpty())
+        val snapshot = Json.decodeFromString<DirectorSnapshot>(Json.encodeToString(engine.snapshot()))
+        snapshot.tracks["visitor"] = PlayerPressureTrack("visitor", assaultIntensity = 4)
+        val restored = InvasionDirector.restore(snapshot, spec, selectDeparture = null)
+        assertNotNull(track(restored).invasion!!.waitingSince)
+        val visitor = observation("visitor").copy(regionFamiliar = false)
+        assertTrue(restored.transition(DirectorFrame(100, listOf(visitor, away))).effects.isEmpty())
+        val frame = DirectorFrame(1, listOf(visitor, away), deploymentTriggers = mapOf(planned.invasionId to visitor.playerId))
+        val effect = restored.transition(frame).effects.single { it.kind == EffectKind.MATERIALIZE }
+        assertEquals(visitor.playerId, effect.playerId)
+        assertEquals(0, track(restored).invasion!!.intensity, "A visitor must not reroll the committed roster")
+        assertTrue(effect.announceWave && effect.silentArrival, "Record the wave's evidence without sounding the horn")
+        assertEquals(planned.deployment, effect.anchor)
+        assertEquals(planned.strategicOrigin, track(restored).invasion!!.strategicOrigin)
+        assertEquals(planned.invasionId, restored.activeInvasionIdFor(visitor.playerId))
+        val beforeInsertion = restored.transition(DirectorFrame(1, targetDeaths = listOf(TargetDeathObservation(visitor.playerId))))
+        assertTrue(beforeInsertion.effects.none { it.kind == EffectKind.MATERIALIZE || it.kind == EffectKind.RETIRE })
+        assertNull(restored.activeInvasionIdFor(visitor.playerId))
+        val next = restored.transition(frame.copy(elapsedTicks = rules.normalPacketSpacingTicks.toLong()))
+            .effects.single { it.kind == EffectKind.MATERIALIZE }
+        restored.transition(DirectorFrame(0, effectResults = listOf(EffectResult(next.effectId))))
+        restored.transition(frame.copy(targetDeaths = listOf(TargetDeathObservation("player"))))
+        assertNull(track(restored).invasion!!.pillageUntilTick)
+        restored.transition(frame.copy(targetDeaths = listOf(TargetDeathObservation(visitor.playerId))))
+        assertNotNull(track(restored).invasion!!.pillageUntilTick)
+        acknowledge(restored, restored.transition(DirectorFrame(600)))
+        assertEquals(0, track(restored).assaultIntensity)
+        assertEquals(3, track(restored, visitor.playerId).assaultIntensity)
+        assertNull(restored.activeInvasionIdFor(visitor.playerId))
+    }
+
+    @Test fun `unrelated deaths during planning neither change difficulty nor release the reservation`() {
+        val director = InvasionDirector.restore(DirectorSnapshot(worldSeed = 17), spec, selectDeparture = null)
+        director.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
+        val pending = track(director).invasion!!
+        assertNull(pending.strategicOrigin)
+        val response = director.transition(DirectorFrame(1, targetDeaths = listOf(TargetDeathObservation("player", pending.invasionId))))
+        assertTrue(response.effects.isEmpty())
+        assertEquals(pending.invasionId, director.activeInvasionIdFor("player"))
+        assertEquals(0, track(director).assaultIntensity)
+    }
+
+    @Test fun `a disconnected visitor cannot reserve a deployed assault indefinitely across restart`() {
+        val director = provenAssault()
+        val assault = track(director).invasion!!
+        director.transition(DirectorFrame(assault.scheduledArrivalEligibleTick))
+        val visitor = observation("visitor").copy(regionFamiliar = false)
+        val packet = director.transition(DirectorFrame(1, listOf(visitor), deploymentTriggers = mapOf(assault.invasionId to visitor.playerId)))
+        assertTrue(packet.effects.any { it.kind == EffectKind.MATERIALIZE && it.silentArrival })
+        acknowledge(director, packet)
+        val owner = observation("player").copy(regionFamiliar = false)
+        assertTrue(director.transition(DirectorFrame(rules.targetUnavailableTicks - 1, listOf(owner))).effects.isEmpty())
+        val restored = InvasionDirector.restore(director.snapshot(), spec, selectDeparture = null)
+        val end = restored.transition(DirectorFrame(1, listOf(owner)))
+        assertEquals(EffectKind.RETIRE, end.effects.single().kind)
+        acknowledge(restored, end)
+        for (id in listOf("player", visitor.playerId)) {
+            assertNull(restored.activeInvasionIdFor(id))
+            assertEquals(0, track(restored, id).assaultIntensity)
+        }
+    }
+
+    @Test fun `a second assault cannot reserve the same deployment`() {
+        // Isolate the reservation check from the independent scout schedule.
+        val delayed = InvasionRuntimeSpec.create(rules.copy(scoutWindowMinTicks = 30000, scoutWindowMaxTicks = 30000), roster)
+        val engine = InvasionDirector.restore(provenAssault().snapshot(), delayed, selectDeparture = null)
+        val site = track(engine).invasion!!.deployment!!
+        val other = observation("other", 70)
+        engine.transition(DirectorFrame(0, listOf(other), commands = listOf(DirectorCommand.Force("other", EncounterKind.ASSAULT))))
+        val waiting = track(engine, "other").invasion!!
+        val proof = StrategicRouteObservation("other", waiting.invasionId, waiting.routeTarget!!, 1,
+            listOf(site), provenOrigin = waiting.departureCandidate, provenGoal = waiting.routeTarget)
+        val result = engine.transition(DirectorFrame(1, listOf(other), strategicRoutes = listOf(proof)))
+        assertFalse(result.events.any { it.type == "assault_dispatched" })
+        assertNull(track(engine, "other").invasion)
+        assertEquals(site, track(engine).invasion!!.deployment)
+    }
+
+    @Test fun `offline assault expires after three server days without spawning`() {
+        val engine = provenAssault()
+        val assault = track(engine).invasion!!
+        assertTrue(engine.transition(DirectorFrame(assault.scheduledArrivalEligibleTick)).effects.isEmpty())
+        assertTrue(engine.transition(DirectorFrame(71999)).effects.isEmpty())
+        assertEquals(EffectKind.RETIRE, engine.transition(DirectorFrame(1)).effects.single().kind)
+    }
+
+    @Test fun `an alternative must match the next seeded column and cannot change attack cadence based on detours`() {
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 55), spec, selectDeparture = null)
+        engine.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.SCOUT))))
+        val state = track(engine).invasion!!
+        val goal = state.routeTarget!!
+        val alternate = InvasionDirector.departureCandidate(55, state.invasionId, 1, goal, rules).copy(y = 75)
+        val proof = StrategicRouteObservation("player", state.invasionId, goal, 1, listOf(goal.copy(x = 4)),
+            provenOrigin = alternate, provenGoal = goal, triedAlternative = true)
+        val response = engine.transition(playerFrame(0, routes = listOf(proof)))
+        assertEquals(1, response.events.count { it.type == "scout_started" })
+        val committed = track(engine).invasion!!
+        assertEquals(alternate, committed.strategicOrigin)
+        val distance = kotlin.math.hypot((alternate.x - goal.x).toDouble(), (alternate.z - goal.z).toDouble())
+        assertEquals(ceil(distance * 1000 / rules.scoutStrategicMilliBlocksPerTick).toLong(), committed.scheduledArrivalEligibleTick)
+    }
+
+    @Test fun `exhausted search releases participants and never accepts a nearby or stale witness`() {
+        val delayedScouts = InvasionRuntimeSpec.create(rules.copy(scoutWindowMinTicks = 30000, scoutWindowMaxTicks = 30000), roster)
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 81), delayedScouts, selectDeparture = null)
+        val party = listOf(observation("a"), observation("b", 1))
+        engine.transition(DirectorFrame(0, party, commands = party.map {
+            DirectorCommand.Force(it.playerId, EncounterKind.ASSAULT, expediteTravel = true)
+        }))
+        repeat(8) { attempt ->
+            val state = track(engine, "a").invasion!!
+            assertEquals(attempt, state.departureAttempt)
+            assertEquals(state.invasionId, track(engine, "b").joinedInvasionId)
+            val target = state.routeTarget!!
+            val rejected = StrategicRouteObservation("a", state.invasionId, target, attempt.toLong(),
+                listOf(target.copy(x = 4)), provenOrigin = target.copy(x = 88), provenGoal = target)
+            val transition = engine.transition(DirectorFrame(1, party, strategicRoutes = listOf(rejected)))
+            assertTrue(transition.effects.isEmpty())
+            assertFalse(transition.events.any { it.type == "assault_dispatched" })
+        }
+        for (id in listOf("a", "b")) {
+            val after = track(engine, id)
+            assertNull(after.joinedInvasionId)
+            assertTrue(after.invasion?.kind != EncounterKind.ASSAULT)
+            assertTrue(after.nextAssaultEligibleTick > after.eligibleTicks)
+        }
+    }
+
+    @Test fun `site scan is nearest first and clipped at both departure boundaries`() {
+        val goal = BlockPoint("minecraft:overworld", 0, 64, 0)
+        for (x in listOf(512, 600, 768)) {
+            val site = goal.copy(x = x)
+            val columns = InvasionDirector.departureColumns(site, goal, 512..768).toList()
+            assertEquals(site, columns.first())
+            assertEquals(columns.size, columns.distinct().size)
+            assertTrue(columns.all { InvasionDirector.withinDepartureSite(site, it) &&
+                kotlin.math.hypot(it.x.toDouble(), it.z.toDouble()) in 512.0..768.0 })
+            val distances = columns.map { (it.x - x) * (it.x - x) + it.z * it.z }
+            assertEquals(distances.sorted(), distances)
+            assertTrue(site.copy(z = 1) in columns || x == 768)
+            assertFalse(InvasionDirector.withinDepartureSite(site, site.copy(x = x + 9)))
+        }
+    }
+
+    @Test fun `rounded candidate columns stay strictly inside the strategic band`() {
+        val target = BlockPoint("minecraft:overworld", -100, 63, 203)
+        repeat(10000) { attempt ->
+            val p = InvasionDirector.departureCandidate(17L, "scout", attempt, target, rules)
+            assertTrue(kotlin.math.hypot(p.x.toDouble() - target.x, p.z.toDouble() - target.z) in 512.0..768.0)
+        }
+    }
 
     @Test fun `fixed 1024 seed corpus is deterministic and clocks remain in authored bands`() {
         val first = (0L..1_023L).map(::timeline)
@@ -194,6 +400,58 @@ class InvasionDirectorTest {
         assertTrue(arrival.effects.any { it.kind == EffectKind.MATERIALIZE })
     }
 
+    @Test fun `long playtime and old negative offsets never raise a first assault`() {
+        for (old in listOf(0, -2)) {
+            val snapshot = DirectorSnapshot(worldSeed = 4, tracks = linkedMapOf("player" to
+                PlayerPressureTrack("player", eligibleTicks = 720_000, assaultIntensity = old)))
+            val engine = InvasionDirector.restore(Json.decodeFromString(Json.encodeToString(snapshot)), spec)
+            engine.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
+            assertEquals(0, track(engine).assaultIntensity)
+            assertEquals(0, track(engine).invasion!!.intensity)
+            assertEquals(16, track(engine).invasion!!.waves.first().members.size)
+        }
+    }
+
+    @Test fun `lowest tier sets group strength and only actual fighters advance once across reload`() {
+        val tiers = linkedMapOf("a" to 4, "b" to 0, "c" to 2, "d" to 5)
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 4, tracks = tiers.mapValuesTo(linkedMapOf()) {
+            PlayerPressureTrack(it.key, assaultIntensity = it.value)
+        }), spec)
+        engine.transition(DirectorFrame(0, tiers.keys.map { observation(it) },
+            commands = tiers.keys.map { DirectorCommand.Force(it, EncounterKind.ASSAULT) }))
+        val snapshot = engine.snapshot()
+        val group = snapshot.invasionFor("a")!!
+        assertEquals(0, group.intensity)
+        assertEquals(EncounterPolicy.memberCount(EncounterKind.ASSAULT, 0, tiers.size, rules), group.waves.first().members.size)
+        // Model all three delivered waves just before the final defeat frame.
+        group.phase = InvasionPhase.ACTIVE
+        group.waves.forEach { it.materializedMembers = it.members.size; it.queuedMembers = it.members.size }
+        val fighting = InvasionDirector.restore(snapshot, spec)
+        fighting.transition(DirectorFrame(0, combat = listOf("a", "a", "b", "d", "outsider").map {
+            CombatObservation(group.invasionId, it)
+        }))
+        assertTrue(group.combatantIds.isEmpty(), "A restored director must not mutate its input")
+        val reloaded = InvasionDirector.restore(Json.decodeFromString(Json.encodeToString(fighting.snapshot())), spec)
+        val clear = DirectorFrame(0, memberDefeats = group.members.map { MemberDefeatObservation(group.invasionId, it.memberId) })
+        repeat(2) { reloaded.transition(clear) }
+        assertEquals(listOf(5, 1, 2, 5), tiers.keys.map { track(reloaded, it).assaultIntensity })
+        assertFalse("outsider" in reloaded.snapshot().tracks)
+    }
+
+    @Test fun `scout combat and victory leave the assault tier unchanged`() {
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 7, tracks = linkedMapOf(
+            "player" to PlayerPressureTrack("player", assaultIntensity = 3))), spec)
+        engine.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.SCOUT, expediteTravel = true))))
+        drainWave(engine)
+        val scout = track(engine).invasion!!
+        assertEquals(3, scout.intensity)
+        assertTrue(scout.waves.single().materializedMembers > 0)
+        engine.transition(DirectorFrame(0, combat = listOf(CombatObservation(scout.invasionId, "player")),
+            memberDefeats = scout.members.map { MemberDefeatObservation(scout.invasionId, it.memberId) }))
+        assertNull(track(engine).invasion)
+        assertEquals(3, track(engine).assaultIntensity)
+    }
+
     @Test fun `group scaling shares one encounter and exact provisional sizes`() {
         assertEquals(listOf(3, 3, 4, 4, 5, 6), (0..5).map {
             EncounterPolicy.memberCount(EncounterKind.SCOUT, it, 1, InvasionRules())
@@ -315,19 +573,28 @@ class InvasionDirectorTest {
         val injured = engine.transition(DirectorFrame(0, players = listOf(observation("player", low = true))))
         assertTrue(injured.effects.none { it.kind == EffectKind.RETIRE })
         assertNotNull(track(engine).invasion)
-        val retire = engine.transition(DirectorFrame(0, players = listOf(observation("player", low = true)),
-            targetDeaths = listOf(TargetDeathObservation("player"))))
-        assertTrue(retire.effects.none { it.kind == EffectKind.MATERIALIZE })
+        val death = DirectorFrame(0, players = listOf(observation("player", low = true)),
+            targetDeaths = listOf(TargetDeathObservation("player")))
+        val pending = engine.transition(death)
+        assertTrue(pending.effects.any { it.kind == EffectKind.MATERIALIZE })
+        assertTrue(pending.effects.none { it.kind == EffectKind.RETIRE })
+        acknowledge(engine, pending)
+        val loss = engine.transition(death)
+        assertTrue(loss.effects.none { it.kind == EffectKind.MATERIALIZE })
+        val retire = engine.transition(DirectorFrame(600))
+        assertEquals(EffectKind.RETIRE, retire.effects.single().kind)
         acknowledge(engine, retire)
         val track = track(engine)
         assertNull(track.invasion)
-        assertEquals(-1, track.outcomeAdjustment)
+        assertEquals(0, track.assaultIntensity, "Losses at zero cannot create a difficulty debt")
         assertTrue(track.nextAssaultEligibleTick >= track.eligibleTicks + 250)
     }
 
     @Test fun `first participant death leaves only survivors for 600 ticks across reload`() {
         val spec = fixedSpec()
-        val engine = InvasionDirector.create(61, spec)
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 61, tracks = linkedMapOf(
+            "player" to PlayerPressureTrack("player", assaultIntensity = 3),
+            "second" to PlayerPressureTrack("second", assaultIntensity = 2))), spec)
         val players = listOf(observation("player"), observation("second", 5))
         engine.transition(DirectorFrame(0, players, commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
         acknowledge(engine, engine.transition(DirectorFrame(20, players, strategicRoutes = fixtureRoutes(engine))))
@@ -345,7 +612,8 @@ class InvasionDirectorTest {
         assertEquals(EffectKind.RETIRE, end.effects.single { it.invasionId == active.invasionId }.kind)
         acknowledge(resumed, end)
         assertNull(track(resumed).invasion)
-        assertEquals(-1, track(resumed).outcomeAdjustment)
+        assertEquals(3, track(resumed).assaultIntensity, "The idle owner did not fight")
+        assertEquals(1, track(resumed, "second").assaultIntensity)
     }
 
     @Test fun `assault intent and active clock suspend while target is unavailable then resume`() {

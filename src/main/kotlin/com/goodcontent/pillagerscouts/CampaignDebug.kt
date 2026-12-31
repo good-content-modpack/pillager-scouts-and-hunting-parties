@@ -2,7 +2,6 @@ package com.goodcontent.pillagerscouts
 
 import com.goodcontent.pillagerscouts.core.*
 import com.goodcontent.pillagerscouts.data.PillagerWorldData
-import com.goodcontent.pillagerscouts.system.CampaignDeparture
 import com.goodcontent.pillagerscouts.system.CampaignBatchPopulation
 import com.goodcontent.pillagerscouts.system.InvasionRoster
 import com.goodcontent.pillagerscouts.system.InvasionRuntime
@@ -48,9 +47,7 @@ internal object CampaignDebug {
             if (id in sessions || track?.invasion != null || track?.joinedInvasionId != null)
                 return "Player already belongs to a campaign or debug run"
             val spec = InvasionRoster.runtimeSpec(server)
-            sessions[id] = Session(CampaignDebugRun(id, action == "gauntlet", snapshot, spec) { target, proposed ->
-                CampaignDeparture.select(server.overworld(), target, proposed, spec.rules.approachMaximumBlocks)
-            })
+            sessions[id] = Session(CampaignDebugRun(id, action == "gauntlet", snapshot, spec, selectDeparture = null))
             return null
         }
         val session = sessions[id] ?: return "No debug run for this player; natural campaigns cannot be controlled"

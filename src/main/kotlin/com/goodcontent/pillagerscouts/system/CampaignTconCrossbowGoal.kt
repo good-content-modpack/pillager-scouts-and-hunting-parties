@@ -78,7 +78,7 @@ internal class CampaignTconCrossbowGoal(private val pillager: Pillager) : Goal()
                 val arrow = ItemStack(Items.ARROW).save(CompoundTag())
                 ModifiableCrossbowItem.fireCrossbow(ToolStack.from(pillager.mainHandItem), pillager,
                     false, net.minecraft.world.InteractionHand.MAIN_HAND, arrow)
-                nextShotTick = pillager.level().gameTime + 40
+                nextShotTick = pillager.level().gameTime + com.goodcontent.pillagerscouts.core.RegionalRoster.TCON_INTERVAL
             }
         }
     }

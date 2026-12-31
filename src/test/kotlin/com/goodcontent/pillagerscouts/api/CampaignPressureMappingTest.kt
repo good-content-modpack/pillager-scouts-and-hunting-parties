@@ -26,10 +26,10 @@ class CampaignPressureMappingTest {
     }
 
     @Test fun idlePressureAndRetirementNeverInferSurvivalFromDifficultyOrDeath() {
-        val track = PlayerPressureTrack("player", eligibleTicks = 20, outcomeAdjustment = -1)
+        val track = PlayerPressureTrack("player", eligibleTicks = 20, assaultIntensity = 0)
         val snap = DirectorSnapshot(worldSeed = 1, tracks = linkedMapOf("player" to track))
         assertEquals(GATHERING, CampaignStatusApi.state(snap, "player"))
-        track.outcomeAdjustment = 1
+        track.assaultIntensity = 5
         assertEquals(GATHERING, CampaignStatusApi.state(snap, "player"))
         val retiring = InvasionState("test", EncounterKind.SCOUT, "player", listOf("player"), 0,
             emptyList(), phase = InvasionPhase.RETIRING)

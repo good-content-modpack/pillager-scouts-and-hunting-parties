@@ -11,7 +11,6 @@ data class InvasionRules(
     val assaultWindowMaxTicks: Long = 144_000L,
     val assaultWarningSurfaceTicks: Long = 2_400L,
     val deathGraceTicks: Long = 24_000L,
-    val timeTierTicks: Long = 144_000L,
     val maximumIntensity: Int = 5,
     val scoutMinimumMembers: Int = 3,
     val scoutMaximumMembers: Int = 6,
@@ -42,7 +41,7 @@ data class InvasionRules(
     init {
         require(scoutWindowMinTicks in 0..scoutWindowMaxTicks)
         require(assaultWindowMinTicks in 0..assaultWindowMaxTicks)
-        require(assaultWarningSurfaceTicks >= 0 && deathGraceTicks >= 0 && timeTierTicks > 0)
+        require(assaultWarningSurfaceTicks >= 0 && deathGraceTicks >= 0)
         require(maximumIntensity >= 0)
         require(scoutMinimumMembers in 1..scoutMaximumMembers && scoutMaximumMembers <= scoutGroupCap)
         require(assaultMinimumMembers in 1..assaultMaximumMembers && assaultMaximumMembers <= assaultGroupCap)
@@ -88,6 +87,9 @@ data class StrategicRouteObservation(
     val checkedAtTick: Long,
     val route: List<BlockPoint>,
     val failureReason: String? = null,
+    val provenOrigin: BlockPoint? = null,
+    val provenGoal: BlockPoint? = null,
+    val triedAlternative: Boolean = false,
 )
 
 @Serializable
@@ -106,7 +108,11 @@ data class PlayerObservation(
 @Serializable enum class InvasionPhase { WARNED, APPROACHING, READY_TO_MATERIALIZE, ACTIVE, RETIRING }
 @Serializable enum class InvasionOutcome { CLEARED, TARGET_DIED, RETIRED }
 
-@Serializable data class MemberPlan(val memberId: String, val recruitId: String, val cost: Int, val waveIndex: Int = 0)
+@Serializable data class MemberPlan(
+    val memberId: String, val recruitId: String, val cost: Int, val waveIndex: Int = 0,
+    // Older positive-tier plans issued every Pillager a Tinkers crossbow.
+    val basicCrossbow: Boolean = false,
+)
 
 @Serializable
 data class WavePlan(
@@ -118,6 +124,20 @@ data class WavePlan(
     var startedTick: Long = -1L,
     var startedActiveTick: Long? = null,
 )
+
+@Serializable
+data class HuntingParty(
+    var contactAt: Long? = null,
+    var resisted: Boolean = false,
+    var trader: String? = null,
+    var withdrawing: Boolean = false,
+    var nextPotion: Long = 0,
+) {
+    companion object {
+        const val BREAK_OFF = 600L
+        const val ESCAPE = 400L
+    }
+}
 
 @Serializable
 data class InvasionState(
@@ -146,6 +166,14 @@ data class InvasionState(
     var scheduledArrivalEligibleTick: Long = 0L,
     var warningIssued: Boolean = false,
     var strategicOrigin: BlockPoint? = null,
+    var departureCandidate: BlockPoint? = null,
+    var departureAttempt: Int = 0,
+    // Only an accepted assault witness can establish a fixed deployment. Legacy and scout
+    // journeys without one retain their original pursuit semantics.
+    var deployment: BlockPoint? = null,
+    var ambushTarget: String? = null,
+    var silentAmbush: Boolean = false,
+    var waitingSince: Long? = null,
     var strategicPosition: BlockPoint? = null,
     var strategicRoute: MutableList<BlockPoint> = mutableListOf(),
     var strategicRouteIndex: Int = 0,
@@ -163,7 +191,11 @@ data class InvasionState(
     var routePursuedPlayerId: String? = null,
     var warningDeliveredAtEligibleTick: Long? = null,
     val materializedEntityIds: MutableMap<String, String> = linkedMapOf(),
+    val combatantIds: MutableSet<String> = linkedSetOf(),
+    val hunt: HuntingParty? = if (kind == EncounterKind.SCOUT) HuntingParty() else null,
 ) {
+    val force: IncursionForce get() = waves.firstOrNull()?.members?.firstOrNull()?.let { RegionalRoster.forceOf(it.recruitId) }
+        ?: IncursionForce.PILLAGERS
     fun eligibleClock(ownerEligibleTick: Long): Long = encounterEligibleTick ?: ownerEligibleTick
     val members: List<MemberPlan> get() = waves.flatMap(WavePlan::members)
     val threatBudget: Int get() = waves.sumOf(WavePlan::budget)
@@ -194,10 +226,10 @@ data class InvasionState(
     private fun validEntityId(id: String) = try { java.util.UUID.fromString(id).toString() == id }
         catch (_: IllegalArgumentException) { false }
 
-    internal fun detachedCopy() = copy(participantPlayerIds = participantPlayerIds.toList(),
+    internal fun detachedCopy() = copy(hunt = hunt?.copy(), participantPlayerIds = participantPlayerIds.toList(),
         waves = waves.map { it.copy(members = it.members.toList()) }, defeatedMemberIds = defeatedMemberIds.toMutableSet(),
         observedCells = LinkedHashMap(observedCells), usedAnchors = usedAnchors.toMutableList(), strategicRoute = strategicRoute.toMutableList(),
-        materializedEntityIds = LinkedHashMap(materializedEntityIds))
+        materializedEntityIds = LinkedHashMap(materializedEntityIds), combatantIds = combatantIds.toMutableSet())
 }
 
 @Serializable
@@ -207,7 +239,8 @@ data class PlayerPressureTrack(
     var nextScoutEligibleTick: Long = -1L,
     var nextAssaultEligibleTick: Long = -1L,
     var encounterSequence: Long = 0L,
-    var outcomeAdjustment: Int = 0,
+    // Preserve saved outcome credit, never infer victories from legacy eligible time.
+    @SerialName("outcomeAdjustment") var assaultIntensity: Int = 0,
     var invasion: InvasionState? = null,
     var joinedInvasionId: String? = null,
     var expediteNextEncounter: EncounterKind? = null,
@@ -259,14 +292,16 @@ data class DirectorEffect(
     private val strategicFrontier: StrategicFrontier = StrategicFrontier.OPEN,
     private val validateApproach: Boolean = true,
     val announceWave: Boolean = false,
+    val silentArrival: Boolean = false,
     val abbreviatedWarning: Boolean = false,
+    val force: IncursionForce = IncursionForce.PILLAGERS,
 ) {
     internal fun detachedCopy() = copy(members = members.toList(), participantPlayerIds = participantPlayerIds.toList())
 }
 
 @Serializable data class EffectResult(val effectId: String, val successful: Boolean = true)
 @Serializable data class MemberDefeatObservation(val invasionId: String, val memberId: String)
-@Serializable data class CombatObservation(val invasionId: String)
+@Serializable data class CombatObservation(val invasionId: String, val playerId: String? = null)
 @Serializable data class TargetDeathObservation(val playerId: String, val expectedInvasionId: String? = null)
 
 @Serializable
@@ -292,6 +327,7 @@ data class DirectorFrame(
     val liveCampaignMobs: Int = 0,
     val secondSpawnCount: Int = 0,
     val strategicRoutes: List<StrategicRouteObservation> = emptyList(),
+    val deploymentTriggers: Map<String, String> = emptyMap(),
 ) {
     init { require(liveCampaignMobs >= 0 && secondSpawnCount >= 0) { "Campaign population counters cannot be negative" } }
 }

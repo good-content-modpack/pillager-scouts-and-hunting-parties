@@ -53,6 +53,10 @@ internal object CampaignTargetPolicy {
     fun eligible(mob: Mob, target: LivingEntity): Boolean = target.isAlive && target.level() === mob.level() &&
         (target !is ServerPlayer || target.gameMode.gameModeForPlayer == GameType.SURVIVAL)
 
+    fun eligibleForGroup(player: ServerPlayer, primary: ServerPlayer): Boolean =
+        player.isAlive && player.serverLevel() === primary.serverLevel() &&
+            player.gameMode.gameModeForPlayer == GameType.SURVIVAL && player.distanceToSqr(primary) <= 16 * 16
+
     fun mayRetaliate(eligible: Boolean, attackable: Boolean, allied: Boolean): Boolean = eligible && attackable && !allied
 
     fun mayRetaliate(mob: Mob, target: LivingEntity): Boolean = eligible(mob, target) &&
@@ -68,6 +72,9 @@ object InvasionRuntime {
     const val TARGET_TAG = "PillagerCampaignsTarget"
     const val KIND_TAG = "PillagerCampaignsKind"
     const val WAVE_TAG = "PillagerCampaignsWave"
+    private const val SUPPRESS_TAG = "IncursionSuppressionTarget"
+    private val suppressionShooters = com.goodcontent.pillagerscouts.core.IncursionUnit.entries
+        .filter { it.role == com.goodcontent.pillagerscouts.core.RecruitRole.RANGED }.mapTo(hashSetOf()) { it.id }
     private const val LAST_ATTACKER_TAG = "PillagerCampaignsLastAttacker"
     private const val LAST_HIT_TICK_TAG = "PillagerCampaignsLastHitTick"
 
@@ -80,7 +87,7 @@ object InvasionRuntime {
                 EffectKind.WARN -> EffectResult(effect.effectId, warn(server, effect))
                 EffectKind.MATERIALIZE -> {
                     val successful = materializeConnected(server, effect, rules, notifications) ?: return@mapNotNull null
-                    if (successful && effect.announceWave) notifications += { announceWave(server, effect) }
+                    if (successful && effect.announceWave && !effect.silentArrival) notifications += { announceWave(server, effect) }
                     EffectResult(effect.effectId, successful)
                 }
                 EffectKind.RETIRE -> EffectResult(effect.effectId, retire(server, effect.invasionId))
@@ -98,14 +105,20 @@ object InvasionRuntime {
 
     private fun warn(server: MinecraftServer, effect: DirectorEffect): Boolean {
         val recipients = warningPlayerIds(effect).mapNotNull { player(server, it) }.filter { recipient ->
-            recipient.isAlive && recipient.serverLevel() === server.overworld() &&
-                recipient.gameMode.gameModeForPlayer == GameType.SURVIVAL && LoadedSpawnChecks.isNearSurface(recipient)
+            recipient.isAlive && recipient.gameMode.gameModeForPlayer == GameType.SURVIVAL &&
+                (effect.anchor != null || (recipient.serverLevel() === server.overworld() && LoadedSpawnChecks.isNearSurface(recipient)))
         }
         var delivered = false
         recipients.forEach { player ->
             try {
+                val local = effect.anchor?.let { site ->
+                    player.serverLevel() === server.overworld() && player.chunkPosition().getChessboardDistance(
+                        net.minecraft.world.level.ChunkPos(site.x shr 4, site.z shr 4)) <= server.playerList.simulationDistance
+                } ?: true
+                val title = if (local) "${effect.force.label} are marching towards you"
+                    else "${effect.force.label} are marching towards somewhere you frequent"
                 GameplayNotices.send(player, GameplayNotice("campaign:${effect.invasionId}:warning", NoticeTheme.COMBAT,
-                    Component.literal("Pillager assault forming"), Component.literal(
+                    Component.literal(title), Component.literal(
                         when {
                             effect.invasionId.startsWith("debug:") -> "Debug assault approaching."
                             effect.abbreviatedWarning -> "An expedited assault is approaching."
@@ -122,12 +135,25 @@ object InvasionRuntime {
 
     private fun announceWave(server: MinecraftServer, effect: DirectorEffect) {
         val message = if (effect.encounterKind == com.goodcontent.pillagerscouts.core.EncounterKind.ASSAULT)
-            "Pillager assault wave ${effect.waveIndex + 1}/3 has arrived."
-        else "A pillager scouting party has arrived."
+            "${effect.force.singular} assault wave ${effect.waveIndex + 1}/3 has arrived."
+        else "${effect.force.label} have sent a hunting party."
         warningPlayerIds(effect).mapNotNull { player(server, it) }.forEach { recipient ->
             recipient.playNotifySound(SoundEvents.RAID_HORN.get(), SoundSource.HOSTILE, 0.85f, 1.05f)
             GameplayNotices.send(recipient, GameplayNotice("campaign:${effect.invasionId}:wave:${effect.waveIndex}",
                 NoticeTheme.COMBAT, Component.literal(message), Component.literal("Defend your position.")))
+        }
+    }
+
+    internal fun victory(server: MinecraftServer, invasion: com.goodcontent.pillagerscouts.core.InvasionState,
+                         withdrawal: Boolean) {
+        val text = if (withdrawal) "${invasion.force.label} are withdrawing."
+            else "${invasion.force.singular} ${if (invasion.hunt == null) "assault" else "hunting party"} defeated."
+        (invasion.ambushTarget?.let { listOf(it) } ?: invasion.participantPlayerIds).forEach { id ->
+            val recipient = player(server, id) ?: return@forEach
+            try {
+                GameplayNotices.send(recipient, GameplayNotice("campaign:${invasion.invasionId}:victory", NoticeTheme.COMBAT,
+                    Component.literal(text), Component.literal(if (withdrawal) "Victory. Pursuit is optional." else "Position defended.")))
+            } catch (failure: RuntimeException) { notificationFailure(failure) }
         }
     }
 
@@ -138,12 +164,14 @@ object InvasionRuntime {
     private fun materializeConnected(server: MinecraftServer, effect: DirectorEffect, rules: InvasionRules,
                                      notifications: MutableList<() -> Unit>): Boolean? {
         val level = server.overworld()
-        val targetId = VirtualCampaignRouting.targetId(effect.invasionId)
+        val deployed = !effect.invasionId.startsWith("debug:") &&
+            PillagerWorldData.get(server).invasionSnapshot(effect.invasionId)?.ambushTarget == effect.playerId
+        val targetId = if (deployed) effect.playerId else VirtualCampaignRouting.targetId(effect.invasionId)
             ?: return rejected(level, effect, "virtual_proof_missing")
         val target = player(server, targetId) ?: return null
         if (!spawnTargetEligible(level, target, effect.invasionId)) return null
         val livePosition = BlockPoint(target.level().dimension().location().toString(), target.blockX, target.blockY, target.blockZ)
-        return when (VirtualCampaignRouting.admission(level, effect.invasionId, effect.anchor, livePosition)) {
+        return when (VirtualCampaignRouting.admission(level, effect.invasionId, effect.anchor, livePosition, deployed)) {
             VirtualCampaignRouting.Admission.WAIT -> null
             VirtualCampaignRouting.Admission.REJECT -> rejected(level, effect, "virtual_proof_invalid_at_insertion")
             VirtualCampaignRouting.Admission.READY -> materialize(level, target, effect, rules, notifications)
@@ -207,10 +235,6 @@ object InvasionRuntime {
             return rejected(level, effect, "conflicting_member_identity")
         val missing = effect.members.filter { it.memberId !in existing && !invasion.alreadyMaterialized(it.memberId) }
         if (missing.isEmpty()) return true
-        val positions = LoadedSpawnChecks.memberPositions(level, anchorPos, missing.size)
-        if (positions.size != missing.size) return rejected(level, effect, "insufficient_positions")
-        if (positions.any { !level.isPositionEntityTicking(it) }) return rejected(level, effect, "inactive_spawn_area")
-
         // Resolve the persisted encounter tier rather than inferring it from wave index: later
         // intensity tiers also have a first wave, and retries keep the same saved invasion.
         val firstTier = invasion.intensity == 0
@@ -219,6 +243,23 @@ object InvasionRuntime {
         fun recruitId(member: com.goodcontent.pillagerscouts.core.MemberPlan) =
             if (firstTier && member.recruitId == "takesapillage:archer") "minecraft:pillager" else member.recruitId
 
+        val types = missing.map { ForgeRegistries.ENTITY_TYPES.getValue(ResourceLocation(recruitId(it)))
+            ?: return rejected(level, effect, "missing_provider") }
+        val occupied = mutableListOf<net.minecraft.world.phys.AABB>()
+        val positions = LoadedSpawnChecks.memberPositions(level, anchorPos, missing.size) { i, pos ->
+            val box = types[i].dimensions.makeBoundingBox(pos.x + 0.5, pos.y.toDouble(), pos.z + 0.5)
+            if (occupied.any { it.intersects(box) } || !level.isPositionEntityTicking(pos) ||
+                !level.worldBorder.isWithinBounds(box) || !level.noCollision(box) || level.containsAnyLiquid(box) ||
+                level.getEntitiesOfClass(LivingEntity::class.java, box).isNotEmpty()) false
+            else { occupied += box; true }
+        }
+        if (positions.size != missing.size) return rejected(level, effect, "insufficient_positions")
+        // Suppress the defending group, not just its owner. Keep the original target
+        // tag as fallback and never recruit bystanders or expose a silent visitor ambush.
+        val defenders = if (effect.encounterKind == com.goodcontent.pillagerscouts.core.EncounterKind.ASSAULT &&
+            effect.waveIndex == 0 && !invasion.silentAmbush && target.stringUUID in invasion.participantPlayerIds)
+            invasion.participantPlayerIds.filter { it != target.stringUUID }.mapNotNull { player(server, it) }
+                .filter { CampaignTargetPolicy.eligibleForGroup(it, target) } else emptyList()
         val joined = mutableListOf<Mob>()
         fun insert() = insertCampaignPacket(missing.zip(positions),
             create = { (member, _) ->
@@ -238,6 +279,12 @@ object InvasionRuntime {
                 mob.persistentData.putUUID(TARGET_TAG, target.uuid)
                 mob.persistentData.putString(KIND_TAG, effect.encounterKind.name.lowercase())
                 mob.persistentData.putInt(WAVE_TAG, effect.waveIndex)
+                if (defenders.isNotEmpty() && member.recruitId in suppressionShooters) {
+                    val slot = invasion.waves.first().members.indexOfFirst { it.memberId == member.memberId }
+                    if (slot >= 0) defenders.getOrNull(slot % (defenders.size + 1) - 1)?.let {
+                        mob.persistentData.putUUID(SUPPRESS_TAG, it.uuid)
+                    }
+                }
                 mob.target = target
                 if (firstTier) {
                     // Early recruits use native combat, not randomized TCon materials or
@@ -248,6 +295,8 @@ object InvasionRuntime {
                         "minecraft:pillager" -> mob.setItemSlot(EquipmentSlot.MAINHAND, ItemStack(Items.CROSSBOW))
                         "takesapillage:skirmisher" -> mob.setItemSlot(EquipmentSlot.MAINHAND, ItemStack(Items.STONE_SWORD))
                     }
+                } else if (member.basicCrossbow && mob is Pillager) {
+                    mob.setItemSlot(EquipmentSlot.MAINHAND, ItemStack(Items.CROSSBOW))
                 } else if (ModList.get().isLoaded("tconstruct")) {
                     optionalCampaignWeapon({ CampaignTconLoadouts.build(mob) }, ::optionalLoadoutFailure)
                         ?.let { (loadout, weapon) -> CampaignTconLoadouts.equip(mob, loadout, weapon) }
@@ -285,11 +334,9 @@ object InvasionRuntime {
             joined.forEach(Entity::discard)
             return rejected(level, effect, "lost_campaign_owner")
         }
-        notifications += {
-            CampaignTraceBridge.record(effect.invasionId, anchorPos) {
-                (warningPlayerIds(effect).mapNotNull { player(server, it) } + target)
-                    .distinctBy { it.uuid }.filter { it.serverLevel() === level }
-            }
+        // One approach per arriving wave, not a fresh trail for every rate-limited packet.
+        if (effect.announceWave && joined.isNotEmpty()) notifications += {
+            CampaignTraceBridge.record(level, effect.invasionId, anchorPos, invasion.force.name)
         }
         notifications += {
             val log = com.goodcontent.pillagerscouts.PlaytestDiagnostics.LOG
@@ -314,7 +361,7 @@ object InvasionRuntime {
     internal fun exactCandidate(level: ServerLevel, mob: Mob, pos: BlockPos): Boolean {
         if (level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) return false
         if (!level.worldBorder.isWithinBounds(pos)) return false
-        if (!LoadedSpawnChecks.clearSpawnSpace(level, pos) || !LoadedSpawnChecks.clearSpawnSpace(level, pos.above())) return false
+        if (!LoadedSpawnChecks.exactColumn(level, pos)) return false
         return level.noCollision(mob)
     }
 
@@ -359,13 +406,15 @@ object InvasionRuntime {
         if (!tag.hasUUID(TARGET_TAG)) return
         val level = mob.level() as? ServerLevel ?: return
         if (tag.getString(KIND_TAG) == "assault") {
-            val prey = assaultPrey(mob, level)
+            val id = tag.getString(INVASION_TAG)
+            val pillaging = CampaignDebug.invasion(id)?.pillageUntilTick != null || PillagerWorldData.get(level.server).isPillaging(id)
+            // Wave two disrupts exposed assets. Suppression and execution concentrate on the defender.
+            val prey = if (pillaging || tag.getInt(WAVE_TAG) == 1) assaultPrey(mob, level) else null
             if (prey != null) {
                 if (mob.target !== prey) mob.target = prey
                 return
             }
-            val id = tag.getString(INVASION_TAG)
-            if (CampaignDebug.invasion(id)?.pillageUntilTick != null || PillagerWorldData.get(level.server).isPillaging(id)) {
+            if (pillaging) {
                 mob.target = null
                 mob.navigation.stop()
                 return
@@ -393,13 +442,19 @@ object InvasionRuntime {
             tag.remove(LAST_ATTACKER_TAG)
             tag.remove(LAST_HIT_TICK_TAG)
         }
-        val chosen = activeAttacker ?: target
+        val defender = if (target != null && tag.hasUUID(SUPPRESS_TAG))
+            level.server.playerList.getPlayer(tag.getUUID(SUPPRESS_TAG))?.takeIf {
+                CampaignTargetPolicy.eligibleForGroup(it, target) && mob.sensing.hasLineOfSight(it)
+            } else null
+        val chosen = activeAttacker ?: defender ?: target
         if (mob.target !== chosen) mob.target = chosen
     }
 
     fun recordScoutHit(mob: Mob, attacker: Entity?) {
-        if (mob.persistentData.getString(KIND_TAG) != "scout") return
+        if (mob.persistentData.getString(KIND_TAG) != "scout" || IncursionCombat.withdrawing(mob)) return
         val living = attacker as? LivingEntity ?: return
+        if (living is ServerPlayer) PillagerWorldData.get(living.server).hunt(mob.persistentData.getString(INVASION_TAG),
+            contact = true)?.resisted = true
         if (!CampaignTargetPolicy.mayRetaliate(mob, living)) return
         mob.persistentData.putUUID(LAST_ATTACKER_TAG, living.uuid)
         mob.persistentData.putLong(LAST_HIT_TICK_TAG, mob.level().gameTime)
@@ -407,6 +462,8 @@ object InvasionRuntime {
     }
 
     fun installCombatGoal(mob: Mob) {
+        if (invasionId(mob) != null) IncursionCombat.install(mob)
+        if (IncursionCombat.escaping(mob)) return
         if (mob.goalSelector.availableGoals.none { it.goal is CampaignHuntGoal }) {
             // Dormant while native combat makes progress; temporary MOVE ownership on a stall.
             mob.goalSelector.addGoal(0, CampaignHuntGoal(mob))
@@ -432,6 +489,8 @@ object InvasionRuntime {
         val run = CampaignDebug.forPlayer(player.uuid.toString())
         if (run != null && run.id == invasionId && run.familiar(BlockPoint(Level.OVERWORLD.location().toString(),
                 player.blockX, player.blockY, player.blockZ))) return true
+        // Familiarity is required to initiate an invasion, not to be ambushed by an existing one.
+        if (invasionId != null && PillagerWorldData.get(player.server).invasionSnapshot(invasionId)?.ambushTarget == player.stringUUID) return true
         return com.goodcontent.pillagerscouts.PillagerCampaignsEvents.regionFamiliar(player)
     }
 

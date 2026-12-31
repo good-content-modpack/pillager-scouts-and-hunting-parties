@@ -39,6 +39,7 @@ import net.minecraftforge.event.entity.living.LivingHurtEvent
 import net.minecraftforge.eventbus.api.EventPriority
 import java.util.function.Consumer
 import net.minecraftforge.registries.ForgeRegistries
+import net.minecraftforge.fml.ModList
 import net.minecraftforge.gametest.GameTestHolder
 import net.minecraftforge.gametest.PrefixGameTestTemplate
 import com.mojang.authlib.GameProfile
@@ -94,7 +95,7 @@ object PillagerCampaignsGameTests {
                 // Same short, real opening and witness as the lethality fixture, not a mocked spawn.
                 val origin = BlockPoint("minecraft:overworld", base.x, base.y, base.z + 7)
                 val target = invasion.routeTarget!!
-                invasion.strategicOrigin = origin
+                stageArenaJourney(invasion, origin)
                 VirtualCampaignRouting.enqueue(helper.level, VirtualCampaignRouting.Request(id, run.id, origin, target, id),
                     target, VirtualCampaignRouting.Band(8, 8), emptyList(), 6)
             }
@@ -122,6 +123,16 @@ object PillagerCampaignsGameTests {
             secondChannel.finishAndReleaseAll()
             helper.succeed()
         }
+    }
+
+    // These combat fixtures already skip travel and supply a short arena origin. Stage the
+    // completed timer explicitly now that production no longer assigns one before proof.
+    private fun stageArenaJourney(invasion: InvasionState, origin: BlockPoint) {
+        invasion.departureCandidate = null
+        invasion.strategicOrigin = origin
+        invasion.strategicJourneyTotalMilliBlocks = 8_000L
+        invasion.strategicTravelMilliBlocks = 8_000L
+        invasion.strategicPosition = invasion.routeTarget
     }
 
     private fun regionalPresenceSurvivesNativeSaveAndBlocksFreshPackets(helper: GameTestHelper) {
@@ -473,13 +484,13 @@ object PillagerCampaignsGameTests {
     fun runtimeRosterAndDummyPlayerAtYDriveProductionPolicy(helper: GameTestHelper) {
         val spec = InvasionRoster.runtimeSpec()
         spec.requireValid()
-        val required = setOf(
-            "minecraft:pillager", "takesapillage:archer", "takesapillage:skirmisher",
-            "takesapillage:legioner", "savage_and_ravage:griefer", "savage_and_ravage:trickster",
-            "savage_and_ravage:executioner", "savage_and_ravage:iceologer",
-        )
-        helper.assertTrue(spec.recruits.map { it.entityId }.containsAll(required),
-            "Build roster must expose the authored It Takes a Pillage and Savage & Ravage recruits")
+        val required = mutableSetOf("minecraft:pillager", "takesapillage:skirmisher", "minecraft:vindicator")
+        helper.assertTrue(ModList.get().isLoaded("rats") && ModList.get().isLoaded("goety"),
+            "The native regional fixture requires both Rats and Goety")
+        required += listOf("rats:feral_ratlantean", "rats:ratlantean_ratbot")
+        required += listOf("goety:watchling", "goety:blastling", "goety:snareling", "minecraft:enderman")
+        helper.assertTrue(spec.recruits.map { it.entityId }.toSet() == required,
+            "Build roster must expose exactly the installed regional forces")
         val fake = fake(helper, "policy")
         fake.setGameMode(GameType.SURVIVAL)
         val atY = helper.absolutePos(BlockPos(8, 3, 8))
@@ -491,7 +502,12 @@ object PillagerCampaignsGameTests {
         val encounter = director.snapshot().tracks[fake.uuid.toString()]?.invasion
         helper.assertTrue(encounter?.kind == EncounterKind.SCOUT,
             "A real dummy survival player at the supplied Y must start the due scout policy")
-        helper.assertTrue(encounter?.members?.size == 3, "Initial scout must contain exactly three authored recruits")
+        val expected = when (encounter?.force?.name) {
+            "RATLANTEANS" -> 3
+            "ENDERLINGS" -> 4
+            else -> 5
+        }
+        helper.assertTrue(encounter?.members?.size == expected, "Initial hunting party must match its regional budget")
         helper.succeed()
     }
 
@@ -531,6 +547,18 @@ object PillagerCampaignsGameTests {
         helper.assertTrue(fixtureWitness(helper, base.offset(1, 0, 7), fake.blockPosition()).isEmpty(),
             "The virtual navigator must not supply a spawn witness through a closed gate")
 
+        val occupied = base.offset(3, 0, 4)
+        helper.level.setBlockAndUpdate(occupied, Blocks.TORCH.defaultBlockState())
+        helper.assertTrue(!LoadedSpawnChecks.exactColumn(helper.level, occupied) &&
+            LoadedSpawnChecks.memberPositions(helper.level, occupied, 1).isEmpty(),
+            "A collision-free non-air block must not admit a spawn")
+        helper.level.setBlockAndUpdate(occupied, Blocks.AIR.defaultBlockState())
+        helper.level.setBlockAndUpdate(occupied.above(), Blocks.OAK_LEAVES.defaultBlockState())
+        helper.assertTrue(!LoadedSpawnChecks.exactColumn(helper.level, occupied), "Headroom must be air")
+        helper.level.setBlockAndUpdate(occupied.above(), Blocks.AIR.defaultBlockState())
+        helper.level.setBlockAndUpdate(occupied.below(), Blocks.AIR.defaultBlockState())
+        helper.assertTrue(!LoadedSpawnChecks.exactColumn(helper.level, occupied), "An air gap cannot support a spawn")
+        helper.level.setBlockAndUpdate(occupied.below(), Blocks.STONE.defaultBlockState())
         val solid = base.offset(3, 0, 3)
         helper.level.setBlockAndUpdate(solid, Blocks.STONE.defaultBlockState())
         zombie.moveTo(solid.x + 0.5, solid.y.toDouble(), solid.z + 0.5)
@@ -981,7 +1009,7 @@ object PillagerCampaignsGameTests {
         val rules = InvasionRules(
             scoutWindowMinTicks = 1_000_000, scoutWindowMaxTicks = 1_000_000,
             assaultWindowMinTicks = 20, assaultWindowMaxTicks = 20,
-            assaultWarningSurfaceTicks = 5, timeTierTicks = 1_000_000,
+            assaultWarningSurfaceTicks = 5,
             waveProgressTimeoutTicks = 50, assaultActiveTicks = 500, activeIdleTicks = 300,
             approachMinimumBlocks = 2, approachMaximumBlocks = 10, strategicOriginMinimumBlocks = 11,
             strategicOriginMaximumBlocks = 12, assaultStrategicMilliBlocksPerTick = 2_000,
@@ -1063,7 +1091,13 @@ object PillagerCampaignsGameTests {
         dispatched.forEach { invasionId ->
             val waves = materializedByWave[invasionId].orEmpty()
             helper.assertTrue(waves.keys == setOf(0, 1, 2), "$invasionId did not materialize all three waves: $waves")
-            helper.assertTrue(waves.values.all { it in 16..24 }, "$invasionId produced an out-of-bounds wave: $waves")
+            // No fighters are credited in this dispatch soak, so every cycle remains tier zero.
+            val expected = when (IncursionForce.at(97, target.x, target.z)) {
+                IncursionForce.PILLAGERS -> 16
+                IncursionForce.RATLANTEANS -> 10
+                IncursionForce.ENDERLINGS -> 13
+            }
+            helper.assertTrue(waves.values.all { it == expected }, "$invasionId expected $expected per regional wave: $waves")
             helper.assertTrue(InvasionRuntime.liveMembers(helper.level.server, invasionId).isEmpty(),
                 "$invasionId left campaign mobs behind after completion")
         }
@@ -1108,7 +1142,7 @@ object PillagerCampaignsGameTests {
         val data = PillagerWorldData.get(helper.level.server)
         val staged = data.snapshot()
         val origin = BlockPoint(targetPoint.dimension, base.x, base.y, base.z + 7)
-        staged.tracks.getValue(playerId).invasion!!.strategicOrigin = origin
+        stageArenaJourney(staged.tracks.getValue(playerId).invasion!!, origin)
         data.restoreSnapshot(staged, runtime)
         VirtualCampaignRouting.enqueue(helper.level,
             VirtualCampaignRouting.Request(playerId, invasionId, origin, targetPoint, playerId), targetPoint,
@@ -1223,7 +1257,7 @@ object PillagerCampaignsGameTests {
         }
     }
 
-    private fun materializeFixture(
+    internal fun materializeFixture(
         helper: GameTestHelper,
         player: ServerPlayer,
         effect: DirectorEffect,
@@ -1294,7 +1328,7 @@ object PillagerCampaignsGameTests {
             establishPresence(it, BlockPoint("minecraft:overworld", base.x, base.y, base.z))
         }
 
-    private fun establishPresence(player: ServerPlayer, position: BlockPoint) {
+    internal fun establishPresence(player: ServerPlayer, position: BlockPoint) {
         val presence = RegionalPresence()
         repeat(1_800) { presence.record(position, 20) }
         val data = PillagerWorldData.get(player.serverLevel().server)

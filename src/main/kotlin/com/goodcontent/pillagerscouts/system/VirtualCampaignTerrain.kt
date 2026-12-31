@@ -5,6 +5,11 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability.Point
 import net.minecraft.SharedConstants
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.core.Holder
+import net.minecraft.core.registries.Registries
+import net.minecraft.tags.BiomeTags
+import net.minecraft.world.level.biome.Biome
+import net.minecraft.world.level.biome.Biomes
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.NbtOps
 import net.minecraft.nbt.Tag
@@ -25,17 +30,31 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 
 /** One query's read-only view. Live chunks win; neither source takes a chunk ticket. */
-internal class VirtualCampaignTerrain(private val level: ServerLevel, private val maximumSavedReads: Int) : BlockGetter {
-    private val saved = SavedReadCache<CompletableFuture<SavedChunk?>>(maximumSavedReads)
+internal class VirtualCampaignTerrain(private val level: ServerLevel, private val maximumSavedReads: Int,
+                                      private val shared: Boolean = false) : BlockGetter {
+    private val isolated = SavedReadCache<CompletableFuture<SavedChunk?>>(maximumSavedReads)
+    // Server-thread-owned LRU. Only immutable decoded palettes cross query boundaries.
+    // A zero-budget view remains strictly live-only even on a cache hit.
+    companion object {
+        private val palettes = LinkedHashMap<Long, CompletableFuture<SavedChunk?>>(128, 0.75f, true)
+        private val outstanding = java.util.concurrent.atomic.AtomicInteger()
+        private var owner: ServerLevel? = null
+        fun clear() { palettes.clear(); owner = null }
+        fun invalidateSaved(pos: ChunkPos) { palettes.remove(pos.toLong()) }
+    }
+    var touchedLive = false
+        private set
     private val liveChunkKeys = mutableSetOf<Long>()
     private val cellMemo = mutableMapOf<Point, Cell>()
-    val savedReads: Int get() = saved.submitted
+    var savedReads = 0
+        private set
     val liveReads: Int get() = liveChunkKeys.size
 
     /** Live shape lookups stay on the server thread; clear transient data between tick slices. */
     fun beginSlice() {
         check(level.server.isSameThread)
         cellMemo.clear()
+        touchedLive = false
     }
 
     fun cell(point: Point): Cell = cellMemo.getOrPut(point) {
@@ -61,7 +80,44 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
         }
     }
 
-    fun invalidate(pos: ChunkPos) { saved.invalidate(pos.toLong()) }
+    // Like MOTION_BLOCKING_NO_LEAVES, but use the same non-loading terrain view as the solver.
+    // Ignore leaves only while locating ground, never when checking headroom or traversability.
+    fun surfaceCell(point: Point): Cell {
+        val cell = cell(point)
+        if (cell != Cell.SUPPORT && cell != Cell.OBSTACLE) return cell
+        val pos = BlockPos(point.x, point.y, point.z)
+        if (!level.worldBorder.isWithinBounds(pos)) return Cell.OBSTACLE
+        return if (getBlockState(pos).`is`(BlockTags.LEAVES)) Cell.CLEAR else cell
+    }
+
+    // Use vanilla biome zoom, but never its normal world lookup (which may request a chunk).
+    private val spawnBiomes by lazy {
+        level.biomeManager.withDifferentSource { x, y, z ->
+            val cx = x shr 2
+            val cz = z shr 2
+            level.chunkSource.getChunkNow(cx, cz)?.getNoiseBiome(x, y, z)
+                ?: storedChunk(cx, cz).biome(x, y, z)
+        }
+    }
+
+    /** Strict placement, distinct from walking through collision-free grass. */
+    fun spawnCell(feet: Point): Cell {
+        val pos = BlockPos(feet.x, feet.y, feet.z)
+        if (isOutsideBuildHeight(pos.above()) || !level.worldBorder.isWithinBounds(pos)) return Cell.OBSTACLE
+        return try {
+            val floor = pos.below()
+            val support = cell(feet.offset(dy = -1))
+            when {
+                support == Cell.PENDING || support == Cell.UNKNOWN -> support
+                support != Cell.SUPPORT || !getBlockState(floor).isSolidRender(this, floor) -> Cell.OBSTACLE
+                !getBlockState(pos).isAir || !getBlockState(pos.above()).isAir -> Cell.OBSTACLE
+                spawnBiomes.getBiome(pos).`is`(BiomeTags.IS_OCEAN) -> Cell.OBSTACLE
+                else -> Cell.CLEAR
+            }
+        } catch (_: AwaitingChunk) { Cell.PENDING } catch (_: MissingTerrain) { Cell.UNKNOWN }
+    }
+
+    fun invalidate(pos: ChunkPos) { isolated.invalidate(pos.toLong()); invalidateSaved(pos) }
 
     /** Request all witness columns without blocking; collision shapes may request extra neighbors. */
     fun prefetch(path: List<Point>) {
@@ -84,23 +140,49 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
         val chunkZ = pos.z shr 4
         val key = ChunkPos.asLong(chunkX, chunkZ)
         level.chunkSource.getChunkNow(chunkX, chunkZ)?.let { live ->
+            touchedLive = true
             liveChunkKeys += key
             return live.getBlockState(pos)
         }
-        val future = saved.getOrRead(key) {
+        return storedChunk(chunkX, chunkZ).block(pos)
+    }
+
+    private fun storedChunk(chunkX: Int, chunkZ: Int): SavedChunk {
+        if (maximumSavedReads == 0) throw MissingTerrain
+        val key = ChunkPos.asLong(chunkX, chunkZ)
+        fun submit(): CompletableFuture<SavedChunk?> {
             val chunk = ChunkPos(chunkX, chunkZ)
-            level.chunkSource.chunkMap.read(chunk)
-                .thenApplyAsync { tag -> tag.orElse(null)?.let { SavedChunk.decode(chunk, it) } }
-        } ?: throw MissingTerrain
+            val registry = level.registryAccess().registryOrThrow(Registries.BIOME)
+            val read = level.chunkSource.chunkMap.read(chunk)
+                .thenApplyAsync { tag -> tag.orElse(null)?.let { SavedChunk.decode(chunk, it, registry) } }
+            outstanding.incrementAndGet()
+            read.whenComplete { _, _ -> outstanding.decrementAndGet() }
+            savedReads++
+            return read
+        }
+        val future = if (!shared) isolated.getOrRead(key, ::submit) ?: throw MissingTerrain else {
+            if (owner !== level) { clear(); owner = level }
+            palettes[key] ?: run {
+                if (outstanding.get() >= 8) throw AwaitingChunk
+                if (palettes.size >= maximumSavedReads) {
+                    val oldest = palettes.entries.firstOrNull { it.value.isDone } ?: throw AwaitingChunk
+                    palettes.remove(oldest.key)
+                }
+                submit().also { palettes[key] = it }
+            }
+        }
         if (!future.isDone) throw AwaitingChunk
         val stored = try { future.getNow(null) } catch (_: CompletionException) { null }
-        return stored?.block(pos) ?: throw MissingTerrain
+        return stored ?: throw MissingTerrain
     }
 
     private object AwaitingChunk : RuntimeException(null, null, false, false)
     private object MissingTerrain : RuntimeException(null, null, false, false)
 
-    private class SavedChunk(private val sections: Map<Int, PalettedContainerRO<BlockState>>) {
+    private class SavedChunk(private val sections: Map<Int, PalettedContainerRO<BlockState>>,
+                             private val biomes: Map<Int, PalettedContainerRO<Holder<Biome>>>) {
+        fun biome(x: Int, y: Int, z: Int): Holder<Biome> =
+            biomes[y shr 2]?.get(x and 3, y and 3, z and 3) ?: throw MissingTerrain
         fun block(pos: BlockPos): BlockState = sections[pos.y shr 4]?.get(pos.x and 15, pos.y and 15, pos.z and 15)
             ?: Blocks.AIR.defaultBlockState()
 
@@ -111,12 +193,15 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
             )
 
             /** Decode only current-version, fully generated chunk palettes, with no POI/entity work. */
-            fun decode(pos: ChunkPos, tag: CompoundTag): SavedChunk? {
+            fun decode(pos: ChunkPos, tag: CompoundTag, registry: net.minecraft.core.Registry<Biome>): SavedChunk? {
                 if (tag.getInt("DataVersion") != SharedConstants.getCurrentVersion().dataVersion.version ||
                     tag.getInt("xPos") != pos.x || tag.getInt("zPos") != pos.z ||
                     ChunkStatus.byName(tag.getString("Status")) != ChunkStatus.FULL ||
                     !tag.contains("sections", Tag.TAG_LIST.toInt())) return null
                 val sections = mutableMapOf<Int, PalettedContainerRO<BlockState>>()
+                val biomes = mutableMapOf<Int, PalettedContainerRO<Holder<Biome>>>()
+                val codec = PalettedContainer.codecRO(registry.asHolderIdMap(), registry.holderByNameCodec(),
+                    PalettedContainer.Strategy.SECTION_BIOMES, registry.getHolderOrThrow(Biomes.PLAINS))
                 val list = tag.getList("sections", Tag.TAG_COMPOUND.toInt())
                 for (i in 0 until list.size) {
                     val section = list.getCompound(i)
@@ -125,9 +210,13 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
                         !section.contains("block_states", Tag.TAG_COMPOUND.toInt())) return null
                     val palette = states.parse(NbtOps.INSTANCE, section.getCompound("block_states")).result().orElse(null)
                         ?: return null
-                    if (sections.put(section.getByte("Y").toInt(), palette) != null) return null
+                    val y = section.getByte("Y").toInt()
+                    if (sections.put(y, palette) != null) return null
+                    if (section.contains("biomes", Tag.TAG_COMPOUND.toInt())) {
+                        codec.parse(NbtOps.INSTANCE, section.getCompound("biomes")).result().ifPresent { biomes[y] = it }
+                    }
                 }
-                return SavedChunk(sections)
+                return SavedChunk(sections, biomes)
             }
         }
     }

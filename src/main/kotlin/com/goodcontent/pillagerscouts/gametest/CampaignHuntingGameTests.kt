@@ -71,6 +71,7 @@ object CampaignHuntingGameTests {
                 helper.assertTrue(attacker.target == null, "A scout must ignore the cow")
             } else {
                 attacker.persistentData.putString(InvasionRuntime.KIND_TAG, "assault")
+                attacker.persistentData.putInt(InvasionRuntime.WAVE_TAG, 1) // exposed-asset wave
                 val victim = victims[index]
                 if (victim.health < victim.maxHealth) {
                     helper.assertTrue(victim.lastHurtByMob === attacker, "Assault must hit ${victim.type}")

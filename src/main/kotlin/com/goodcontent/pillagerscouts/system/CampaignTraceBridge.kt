@@ -2,7 +2,8 @@ package com.goodcontent.pillagerscouts.system
 
 import com.goodcontent.pillagerscouts.PillagerCampaignsMod
 import net.minecraft.core.BlockPos
-import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.entity.Mob
 import net.minecraftforge.fml.ModList
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -26,15 +27,34 @@ internal object CampaignTraceBridge {
     private val receiver by lazy {
         if (!ModList.get().isLoaded("footprints_and_death_echoes")) null else resolveStaticTraceReceiver({
             Class.forName("com.goodcontent.footprintsanddeathechoes.server.CampaignTraces")
-                .getMethod("recordApproach", List::class.java, List::class.java)
+                .getMethod("recordApproach", ServerLevel::class.java, List::class.java, List::class.java, String::class.java)
         }) { failure -> PillagerCampaignsMod.LOGGER.warn("Player Traces has no compatible campaign approach receiver", failure) }
     }
 
-    fun record(id: String, anchor: BlockPos, viewers: () -> List<ServerPlayer>) {
+    private val memberReceiver by lazy {
+        if (!ModList.get().isLoaded("footprints_and_death_echoes")) null else resolveStaticTraceReceiver({
+            Class.forName("com.goodcontent.footprintsanddeathechoes.server.CampaignTraces")
+                .getMethod("observeMember", Mob::class.java)
+        }) { failure -> PillagerCampaignsMod.LOGGER.warn("No compatible campaign footprint receiver", failure) }
+    }
+    private var reported = false
+    fun observeMember(mob: Mob) {
+        try {
+            memberReceiver?.invoke(null, mob)
+        } catch (e: Exception) {
+            if (!reported) PillagerCampaignsMod.LOGGER.warn("Could not record campaign footprints", e)
+            reported = true
+        } catch (e: LinkageError) {
+            if (!reported) PillagerCampaignsMod.LOGGER.warn("Incompatible campaign footprint receiver", e)
+            reported = true
+        }
+    }
+
+    fun record(level: ServerLevel, id: String, anchor: BlockPos, force: String) {
         try {
             val method = receiver ?: return
             val route = VirtualCampaignRouting.approachTo(id, anchor)
-            if (route.isNotEmpty()) method.invoke(null, viewers(), route)
+            if (route.isNotEmpty()) method.invoke(null, level, route, VirtualCampaignRouting.supports(id, route), force)
         } catch (e: Exception) {
             PillagerCampaignsMod.LOGGER.warn("Could not record campaign approach {}", id, e)
         } catch (e: LinkageError) {

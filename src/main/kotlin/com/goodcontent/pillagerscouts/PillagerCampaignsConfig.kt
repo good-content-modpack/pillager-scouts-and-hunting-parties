@@ -19,7 +19,6 @@ object PillagerCampaignsConfig {
     private val globalCap: ForgeConfigSpec.IntValue
     private val perTickCap: ForgeConfigSpec.IntValue
     private val perSecondCap: ForgeConfigSpec.IntValue
-    private val timeTier: ForgeConfigSpec.IntValue
     private val approachMin: ForgeConfigSpec.IntValue
     private val approachMax: ForgeConfigSpec.IntValue
     private val localRetry: ForgeConfigSpec.IntValue
@@ -60,10 +59,6 @@ object PillagerCampaignsConfig {
         perSecondCap = b.defineInRange("spawns_per_second", 24, 1, 160)
         b.pop()
 
-        b.push("scaling")
-        timeTier = b.defineInRange("eligible_ticks_per_intensity", 144_000, 1, 12_000_000)
-        b.pop()
-
         b.push("approach")
         approachMin = b.defineInRange("minimum_blocks", 48, 8, 256)
         approachMax = b.defineInRange("maximum_blocks", 72, 8, 384)
@@ -85,7 +80,6 @@ object PillagerCampaignsConfig {
         assaultWindowMaxTicks = maxOf(assaultMin.get(), assaultMax.get()).toLong(),
         assaultWarningSurfaceTicks = assaultWarning.get().toLong(),
         deathGraceTicks = deathGrace.get().toLong(),
-        timeTierTicks = timeTier.get().toLong(),
         groupRadiusBlocks = groupRadius.get(),
         waveProgressTimeoutTicks = waveTimeout.get().toLong(),
         scoutActiveTicks = scoutActive.get().toLong(),

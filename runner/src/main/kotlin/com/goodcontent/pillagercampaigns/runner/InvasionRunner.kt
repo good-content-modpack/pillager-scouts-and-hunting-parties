@@ -61,7 +61,9 @@ object InvasionExperiment {
                 intensities += invasion.intensity
                 val start = materializedAt.getOrPut(invasion.invasionId) { now }
                 if (now - start >= 1_200L) {
-                    record(engine.transition(DirectorFrame(0L, memberDefeats = invasion.members.map { MemberDefeatObservation(invasion.invasionId, it.memberId) })))
+                    record(engine.transition(DirectorFrame(0L,
+                        combat = listOf(CombatObservation(invasion.invasionId, invasion.targetPlayerId)),
+                        memberDefeats = invasion.members.map { MemberDefeatObservation(invasion.invasionId, it.memberId) })))
                     materializedAt.remove(invasion.invasionId)
                 }
             }

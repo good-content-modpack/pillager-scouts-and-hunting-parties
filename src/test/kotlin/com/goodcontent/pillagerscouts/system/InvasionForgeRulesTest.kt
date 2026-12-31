@@ -29,7 +29,11 @@ class InvasionForgeRulesTest {
     @Test fun `authored roster has bounded explicit progression and vanilla fallback`() {
         val roster = InvasionRoster.authored()
         assertTrue(roster.any { it.entityId == "minecraft:pillager" && !it.optional && it.unlockIntensity == 0 })
-        assertTrue(roster.any { it.entityId == "minecraft:ravager" && it.unlockIntensity == 5 && it.maximumPerSquad == 1 })
+        assertEquals(setOf("minecraft:pillager", "takesapillage:skirmisher", "minecraft:vindicator",
+            "rats:ratlantean_ratbot", "rats:feral_ratlantean", "goety:watchling", "goety:blastling",
+            "goety:snareling", "minecraft:enderman"), roster.map { it.entityId }.toSet())
+        assertEquals(setOf("minecraft:vindicator", "rats:feral_ratlantean", "goety:snareling", "minecraft:enderman"),
+            roster.filter { it.unlockIntensity > 0 && it.maximumPerSquad == 1 }.map { it.entityId }.toSet())
         assertTrue(roster.filter { it.role in setOf(RecruitRole.SUPPORT, RecruitRole.ELITE) }.all { it.maximumPerSquad == 1 })
         assertEquals(roster.size, roster.map { it.entityId }.distinct().size)
         assertTrue(roster.all { it.cost > 0 && it.unlockIntensity in 0..5 })
@@ -45,7 +49,7 @@ class InvasionForgeRulesTest {
 
     @Test fun `schema two migration preserves pressure clocks but clears active legacy encounters`() {
         val track = PlayerPressureTrack("player", eligibleTicks = 12_345, nextScoutEligibleTick = 20_000,
-            nextAssaultEligibleTick = 90_000, encounterSequence = 7, outcomeAdjustment = 2,
+            nextAssaultEligibleTick = 90_000, encounterSequence = 7, assaultIntensity = 2,
             invasion = InvasionState("legacy", EncounterKind.SCOUT, "player", listOf("player"), 2,
                 listOf(WavePlan(0, 3, listOf(MemberPlan("member", "minecraft:pillager", 2))))))
         val old = DirectorSnapshot(schemaVersion = 2, worldSeed = 41, tracks = linkedMapOf("player" to track))
@@ -59,7 +63,7 @@ class InvasionForgeRulesTest {
         assertEquals(20_000, migrated.nextScoutEligibleTick)
         assertEquals(90_000, migrated.nextAssaultEligibleTick)
         assertEquals(7, migrated.encounterSequence)
-        assertEquals(2, migrated.outcomeAdjustment)
+        assertEquals(2, migrated.assaultIntensity)
         assertTrue(migrated.invasion == null && migrated.joinedInvasionId == null)
     }
 

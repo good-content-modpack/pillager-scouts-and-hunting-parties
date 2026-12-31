@@ -12,6 +12,9 @@ class VirtualReachability(
     private val maximumExpansions: Int,
     private val terrain: (Point) -> Cell,
     private val retainWitness: Boolean = false,
+    // Reachability does not require shortest-path relaxation. Avoid reopening whole valleys
+    // when a weighted search backtracks around a river or cliff.
+    private val firstVisitOnly: Boolean = false,
 ) {
     data class Point(val x: Int, val y: Int, val z: Int) {
         fun offset(dx: Int = 0, dy: Int = 0, dz: Int = 0) = Point(x + dx, y + dy, z + dz)
@@ -52,6 +55,10 @@ class VirtualReachability(
 
     init { require(maximumExpansions > 0) }
 
+    /** Conservative planning charge for map entries, points, heap slots and parent chains.
+     * Charge all allocated nodes, including stale entries, rather than assuming immediate GC. */
+    fun estimatedSearchBytes(): Long = best.size * 112L + nextOrder * 96L
+
     /** Yield on pending terrain or the per-slice budget. Never block for terrain I/O. */
     fun advance(sliceExpansions: Int): Result {
         require(sliceExpansions > 0)
@@ -90,7 +97,8 @@ class VirtualReachability(
                 val (dx, dz) = CARDINALS[current.nextNeighbor / HEIGHT_STEPS.size]
                 val dy = HEIGHT_STEPS[current.nextNeighbor % HEIGHT_STEPS.size]
                 val destination = node.point.offset(dx, dy, dz)
-                if ((best[destination] ?: Int.MAX_VALUE) > node.distance + 1) {
+                val known = best[destination]
+                if (known == null || (!firstVisitOnly && known > node.distance + 1)) {
                     when (step(node.point, destination)) {
                         Check.YES -> if (destination in bounds) add(destination, node.distance + 1, node) else incomplete = true
                         Check.NO -> Unit
@@ -108,22 +116,26 @@ class VirtualReachability(
     }
 
     /** Recheck just the witness, not the surrounding search space. Call against a fresh terrain slice. */
-    fun validate(path: List<Point>): Result {
-        if (path.firstOrNull() != origin || !isGoal(path.last())) return Result.Unreachable
+    fun validate(path: List<Point>): Result = validateRange(path, 0, path.size)
+
+    /** Each index includes its incoming edge, even at a slice boundary. */
+    fun validateRange(path: List<Point>, start: Int, end: Int): Result {
+        if (path.firstOrNull() != origin || !isGoal(path.last()) || start !in path.indices || end !in start + 1..path.size)
+            return Result.Unreachable
         fun result(check: Check): Result? = when (check) {
             Check.YES -> null
             Check.NO -> Result.Unreachable
             Check.PENDING -> Result.Running
             Check.UNKNOWN -> Result.Unknown(UnknownReason.TERRAIN_OR_BOUNDARY)
         }
-        result(stand(origin))?.let { return it }
-        for (i in 1 until path.size) {
+        if (start == 0) result(stand(origin))?.let { return it }
+        for (i in maxOf(1, start) until end) {
             val from = path[i - 1]
             val to = path[i]
             if (!allowsGeometry(from, to)) return Result.Unreachable
             result(step(from, to))?.let { return it }
         }
-        return Result.Reachable(path.last())
+        return Result.Reachable(path[end - 1])
     }
 
     fun allowsWalk(from: Point, to: Point): Boolean = allowsGeometry(from, to) && step(from, to) == Check.YES

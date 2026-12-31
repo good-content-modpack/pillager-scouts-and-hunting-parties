@@ -8,7 +8,7 @@ class CampaignDebugRun(
     val accelerated: Boolean,
     source: DirectorSnapshot,
     spec: InvasionRuntimeSpec,
-    selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint,
+    selectDeparture: ((BlockPoint, BlockPoint) -> BlockPoint)?,
 ) {
     val id = "debug:${UUID.randomUUID()}"
     // Dispatch at ~15s, rendezvous at ~60s, then two normal progress gates of at most 30s each.
@@ -21,7 +21,7 @@ class CampaignDebugRun(
         rules.assaultStrategicMilliBlocksPerTick
     val track = PlayerPressureTrack(playerId,
         eligibleTicks = source.tracks[playerId]?.eligibleTicks ?: 0,
-        outcomeAdjustment = source.tracks[playerId]?.outcomeAdjustment ?: 0,
+        assaultIntensity = source.tracks[playerId]?.assaultIntensity ?: 0,
         nextScoutEligibleTick = Long.MAX_VALUE,
     ).apply { nextAssaultEligibleTick = eligibleTicks + if (accelerated) 1200L else lead }
     // Keep room for backdating a completed wave's timeout without crossing the -1 (not started) sentinel.

@@ -14,7 +14,8 @@ import kotlinx.serialization.json.Json
 class InvasionDirector private constructor(
     private val state: DirectorSnapshot,
     private val spec: InvasionRuntimeSpec,
-    private val selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint,
+    // Pure simulations can supply a synchronous origin. Forge awaits the terrain witness.
+    private val selectDeparture: ((BlockPoint, BlockPoint) -> BlockPoint)?,
     private val debugId: String? = null,
 ) {
     fun transition(frame: DirectorFrame): DirectorTransition {
@@ -22,7 +23,7 @@ class InvasionDirector private constructor(
         val events = mutableListOf<DirectorEvent>()
         applyCommands(frame.commands, events)
         applyEffectResults(frame.effectResults, events)
-        mergeStrategicRoutes(frame.strategicRoutes)
+        mergeStrategicRoutes(frame, events)
         state.tick += frame.elapsedTicks
         val players = frame.players.associateBy(PlayerObservation::playerId)
         players.values.sortedBy(PlayerObservation::playerId).forEach { player ->
@@ -32,7 +33,7 @@ class InvasionDirector private constructor(
             if (player.eligible) track.eligibleTicks += frame.elapsedTicks
         }
         applyCombat(frame, events)
-        advanceExisting(players, frame.elapsedTicks, events)
+        advanceExisting(players, frame.elapsedTicks, events, frame.deploymentTriggers)
         if (debugId == null || state.tracks.values.none { it.encounterSequence > 0 }) beginDueEncounters(players, events)
         issuePackets(players, frame, events)
         val effects = state.pendingEffects.values.filter { effect ->
@@ -51,6 +52,14 @@ class InvasionDirector private constructor(
     fun rememberMaterializedEntities(id: String, entities: Map<String, String>): Boolean =
         find(id)?.rememberMaterializedEntities(entities) == true
     fun isPillaging(id: String): Boolean = find(id)?.pillageUntilTick != null
+
+    /** Server-thread party state, shared across packets and retained over unloads. */
+    fun hunt(id: String, contact: Boolean = false): HuntingParty? {
+        val invasion = find(id) ?: return null
+        val hunt = invasion.hunt ?: return null
+        if (contact && hunt.contactAt == null) hunt.contactAt = invasion.activeTicks
+        return hunt
+    }
     fun activeInvasionIdFor(playerId: String): String? = state.invasionFor(playerId)?.invasionId
 
     // At shutdown persist observations only: no clock advancement, route work or packet issuance.
@@ -101,17 +110,22 @@ class InvasionDirector private constructor(
     ) {
         val track = track(primary.playerId)
         track.encounterSequence++
-        val timeTier = (track.eligibleTicks / spec.rules.timeTierTicks).toInt()
         track.forcedNextEncounter = null
         val intensity = track.forcedIntensity?.also { track.forcedIntensity = null }
-            ?: (timeTier + track.outcomeAdjustment).coerceIn(0, spec.rules.maximumIntensity)
+            ?: participants.minOf { track(it.playerId).assaultIntensity }.coerceIn(0, spec.rules.maximumIntensity)
         val id = debugId ?: "${kind.name.lowercase()}:${primary.playerId}:g${++state.campaignGeneration}"
         val requestedSize = EncounterPolicy.memberCount(kind, intensity, participants.size, spec.rules)
         val waveCount = if (kind == EncounterKind.SCOUT) 1 else spec.rules.assaultWaves
-        val size = RosterPlanner.feasibleMemberCount(spec.recruits, kind, intensity, waveCount, requestedSize)
-        val waves = (0 until waveCount).map { wave ->
-            RosterPlanner.planWave(spec.recruits, kind, intensity, wave, size, id, state.worldSeed)
+        val force = primary.position?.let { RegionalRoster.select(spec, state.worldSeed, it) }
+        val waves = if (force != null) {
+            (0 until waveCount).map { RegionalRoster.plan(spec, force, kind, intensity, it, requestedSize) }
+        } else {
+            val count = RosterPlanner.feasibleMemberCount(spec.recruits, kind, intensity, waveCount, requestedSize)
+            (0 until waveCount).map { wave ->
+                RosterPlanner.planWave(spec.recruits, kind, intensity, wave, count, id, state.worldSeed)
+            }
         }
+        val size = waves.first().members.size
         val invasion = InvasionState(
             invasionId = id, kind = kind, targetPlayerId = primary.playerId,
             participantPlayerIds = participants.map(PlayerObservation::playerId).sorted(),
@@ -127,6 +141,7 @@ class InvasionDirector private constructor(
         if (invasion.adminExpedited) track.expediteNextEncounter = null
         track.invasion = invasion
         participants.filter { it.playerId != primary.playerId }.forEach { track(it.playerId).joinedInvasionId = id }
+        if (invasion.departureCandidate != null) return
         if (kind == EncounterKind.SCOUT) {
             events += event("scout_started", id, "intensity=$intensity players=${participants.size} members=$size")
         } else {
@@ -134,7 +149,8 @@ class InvasionDirector private constructor(
         }
     }
 
-    private fun advanceExisting(players: Map<String, PlayerObservation>, elapsed: Long, events: MutableList<DirectorEvent>) {
+    private fun advanceExisting(players: Map<String, PlayerObservation>, elapsed: Long, events: MutableList<DirectorEvent>,
+                                triggers: Map<String, String>) {
         primaryTracks().forEach { track ->
             val invasion = track.invasion ?: return@forEach
             if (invasion.phase == InvasionPhase.RETIRING) return@forEach
@@ -143,6 +159,10 @@ class InvasionDirector private constructor(
                 return@forEach
             }
             val battleStarted = invasion.phase == InvasionPhase.ACTIVE || invasion.waves.any { it.materializedMembers > 0 }
+            if (!battleStarted && invasion.deployment != null) {
+                advanceDeployment(track, invasion, players, elapsed, events, triggers[invasion.invasionId])
+                return@forEach
+            }
             val target = chooseTarget(invasion, players, requireFamiliar = !battleStarted)
             val available = target?.let { it.eligible && it.physicallyAvailable } == true
             // Old saves stored deadlines in the owner's units. Seed the encounter clock from that
@@ -150,11 +170,13 @@ class InvasionDirector private constructor(
             val ownerDelta = if (players[track.playerId]?.eligible == true) elapsed else 0L
             invasion.encounterEligibleTick = invasion.eligibleClock(track.eligibleTicks - ownerDelta) + if (available) elapsed else 0L
             // Unfamiliar ground pauses virtual interception, not already-spawned pursuit.
-            if (target == null && invasion.participantPlayerIds.any { id ->
+            if (!battleStarted && target == null && invasion.participantPlayerIds.any { id ->
                     players[id]?.let { it.eligible && it.physicallyAvailable && !it.regionFamiliar } == true
                 }) return@forEach
             invasion.targetUnavailableTicks = if (available) 0L else invasion.targetUnavailableTicks + elapsed
-            if (invasion.kind == EncounterKind.SCOUT &&
+            // Allow short reconnects without advancing combat. Once deployed, never reserve
+            // the party and mob population indefinitely for a missing target.
+            if ((invasion.kind == EncounterKind.SCOUT || (battleStarted && invasion.deployment != null)) &&
                 invasion.targetUnavailableTicks >= spec.rules.targetUnavailableTicks) {
                 requestRetire(track, InvasionOutcome.RETIRED, events)
                 return@forEach
@@ -162,7 +184,7 @@ class InvasionDirector private constructor(
             // Assaults retain their hostile intent while no participant can be pursued.
             // Stop all per-encounter clocks and route work until a target is available again.
             if (invasion.kind == EncounterKind.ASSAULT && !available) return@forEach
-            if (target?.regionFamiliar == true && target.position != null &&
+            if (invasion.hunt?.withdrawing != true && invasion.deployment == null && target?.regionFamiliar == true && target.position != null &&
                 ((invasion.routePursuedPlayerId ?: invasion.targetPlayerId) != target.playerId ||
                     invasion.routeTarget?.let { moved(it, target.position) } == true)) {
                 invasion.routePursuedPlayerId = target.playerId
@@ -176,18 +198,38 @@ class InvasionDirector private constructor(
                 invasion.strategicFrontier = StrategicFrontier.UNKNOWN
                 invasion.validatedAnchor = null
                 invasion.lastRouteFailure = "target_moved"
+                if (invasion.departureCandidate != null) propose(invasion, target.position)
                 invasion.phase = InvasionPhase.APPROACHING
                 updateVirtualPosition(invasion)
             }
             if (battleStarted && available) {
                 invasion.activeTicks += elapsed
+                val party = invasion.hunt
+                if (party?.contactAt != null) {
+                    val since = invasion.activeTicks - requireNotNull(party.contactAt)
+                    if (since >= HuntingParty.BREAK_OFF) {
+                        if (!party.withdrawing) {
+                            party.withdrawing = true
+                            cancelPendingMaterialization(invasion)
+                            invasion.phase = InvasionPhase.ACTIVE // no more route searches after breaking contact
+                            events += event("withdrawal", invasion.invasionId, invasion.force.name)
+                        }
+                        if (since >= HuntingParty.BREAK_OFF + HuntingParty.ESCAPE)
+                            requestRetire(track, InvasionOutcome.CLEARED, events)
+                        return@forEach
+                    }
+                }
                 val idleFrom = invasion.lastCombatActiveTick ?: invasion.activeTicks.also { invasion.lastCombatActiveTick = it }
                 val hardLimit = if (invasion.kind == EncounterKind.SCOUT) spec.rules.scoutActiveTicks else spec.rules.assaultActiveTicks
-                if (invasion.activeTicks >= hardLimit || invasion.activeTicks - idleFrom >= spec.rules.activeIdleTicks) {
+                // Before contact the search timeout still bounds an unreachable party. Once
+                // contact is made, finish the short engagement and escape, even on a late sighting.
+                if (party?.contactAt == null && (invasion.activeTicks >= hardLimit ||
+                        invasion.activeTicks - idleFrom >= spec.rules.activeIdleTicks)) {
                     requestRetire(track, InvasionOutcome.RETIRED, events)
                     return@forEach
                 }
-                if (invasion.kind == EncounterKind.ASSAULT && target?.regionFamiliar == true) advanceWave(invasion, events)
+                if (invasion.kind == EncounterKind.ASSAULT && (target?.regionFamiliar == true || invasion.ambushTarget != null))
+                    advanceWave(invasion, events)
             }
             val needsDelivery = !battleStarted && invasion.warningDeliveredAtEligibleTick == null &&
                 state.pendingEffects.values.none { it.invasionId == invasion.invasionId && it.kind == EffectKind.WARN }
@@ -228,6 +270,49 @@ class InvasionDirector private constructor(
         }
     }
 
+    /** Travel uses server ticks, not player availability. ACK-only frames must never clear a trigger. */
+    private fun advanceDeployment(track: PlayerPressureTrack, invasion: InvasionState,
+                                  players: Map<String, PlayerObservation>, elapsed: Long,
+                                  events: MutableList<DirectorEvent>, trigger: String?) {
+        if (elapsed == 0L && players.isEmpty()) return
+        val site = requireNotNull(invasion.deployment)
+        val now = invasion.eligibleClock(track.eligibleTicks - if (players[track.playerId]?.eligible == true) elapsed else 0) + elapsed
+        invasion.encounterEligibleTick = now
+        if (!invasion.warningIssued && shouldWarn(track, invasion)) {
+            invasion.warningIssued = true
+            if (invasion.participantPlayerIds.any { it in players }) {
+                publish(DirectorEffect("", EffectKind.WARN, invasion.targetPlayerId, invasion.invasionId, invasion.kind,
+                    anchor = site, participantPlayerIds = invasion.participantPlayerIds, abbreviatedWarning = invasion.adminExpedited))
+                events += event("assault_warned", invasion.invasionId)
+            }
+        }
+        if (invasion.phase == InvasionPhase.APPROACHING) advanceStrategic(track, invasion, elapsed, events)
+        if (now < invasion.scheduledArrivalEligibleTick || !virtualJourneyComplete(invasion)) return
+        val arrived = invasion.waitingSince ?: state.tick.also { invasion.waitingSince = it }
+        if (state.tick - arrived >= 3 * 24_000L) {
+            requestRetire(track, InvasionOutcome.RETIRED, events)
+            return
+        }
+        val next = trigger?.let(players::get)?.takeIf { player ->
+            player.eligible && player.physicallyAvailable && player.surfaceEligible &&
+                player.position?.dimension == site.dimension &&
+                state.invasionFor(player.playerId)?.let { it === invasion } != false
+        }?.playerId
+        if (next == invasion.ambushTarget) return
+        if (next != null && (arrived < state.tick || next !in invasion.participantPlayerIds)) invasion.silentAmbush = true
+        cancelPendingMaterialization(invasion)
+        releaseGuest(invasion)
+        invasion.ambushTarget = next
+        if (next != null && next !in invasion.participantPlayerIds) track(next).joinedInvasionId = invasion.invasionId
+        if (next != null) events += event("assault_triggered", invasion.invasionId, next)
+    }
+
+    private fun releaseGuest(invasion: InvasionState) {
+        val guest = invasion.ambushTarget ?: return
+        if (guest !in invasion.participantPlayerIds && state.tracks[guest]?.joinedInvasionId == invasion.invasionId)
+            state.tracks[guest]?.joinedInvasionId = null
+    }
+
     private fun advanceStrategic(
         track: PlayerPressureTrack,
         invasion: InvasionState,
@@ -235,6 +320,7 @@ class InvasionDirector private constructor(
         events: MutableList<DirectorEvent>,
     ) {
         initializeVirtualJourney(invasion, track)
+        if (invasion.departureCandidate != null) return
         val speed = if (invasion.kind == EncounterKind.SCOUT) spec.rules.scoutStrategicMilliBlocksPerTick
             else spec.rules.assaultStrategicMilliBlocksPerTick
         val eligible = invasion.eligibleClock(track.eligibleTicks)
@@ -269,9 +355,10 @@ class InvasionDirector private constructor(
         )
         if (capacity == 0) return
         val ready = primaryTracks().mapNotNull(PlayerPressureTrack::invasion).filter { invasion ->
-            invasion.pillageUntilTick == null &&
+            invasion.pillageUntilTick == null && invasion.hunt?.withdrawing != true &&
                 invasion.phase in setOf(InvasionPhase.READY_TO_MATERIALIZE, InvasionPhase.ACTIVE) &&
-                chooseTarget(invasion, players)?.let { it.surfaceEligible && it.regionFamiliar } == true &&
+                (invasion.deployment == null || invasion.ambushTarget != null) &&
+                chooseTarget(invasion, players)?.let { it.surfaceEligible && (it.regionFamiliar || invasion.ambushTarget == it.playerId) } == true &&
                 invasion.anchor != null && state.tick >= invasion.nextPacketTick && warningLeadElapsed(invasion) &&
                 state.pendingEffects.values.none { it.invasionId == invasion.invasionId && it.kind == EffectKind.MATERIALIZE } &&
                 invasion.waves[invasion.currentWave].queuedMembers < invasion.waves[invasion.currentWave].members.size
@@ -287,9 +374,10 @@ class InvasionDirector private constructor(
             wave.queuedMembers += members.size
             val spacing = spec.rules.normalPacketSpacingTicks * if (chooseTarget(invasion, players)?.lowHealth == true) 3L else 1L
             invasion.nextPacketTick = state.tick + spacing
-            publish(DirectorEffect("", EffectKind.MATERIALIZE, invasion.targetPlayerId, invasion.invasionId,
-                invasion.kind, invasion.currentWave, invasion.anchor, members, invasion.participantPlayerIds,
-                announceWave = announceWave))
+            publish(DirectorEffect("", EffectKind.MATERIALIZE, invasion.ambushTarget ?: invasion.targetPlayerId, invasion.invasionId,
+                invasion.kind, invasion.currentWave, invasion.anchor, members,
+                if (invasion.ambushTarget == null) invasion.participantPlayerIds else listOfNotNull(invasion.ambushTarget),
+                announceWave = announceWave, silentArrival = invasion.silentAmbush))
             capacity -= members.size
             events += event("packet_queued", invasion.invasionId, "wave=${invasion.currentWave} members=${members.size}")
         }
@@ -318,8 +406,9 @@ class InvasionDirector private constructor(
             val invasion = track.invasion ?: return@forEach
             when (effect.kind) {
                 EffectKind.WARN -> {
-                    if (!result.successful) publish(effect.copy(effectId = ""))
-                    else invasion.warningDeliveredAtEligibleTick = invasion.eligibleClock(track.eligibleTicks)
+                    if (!result.successful) {
+                        if (invasion.deployment == null || invasion.waitingSince == null) publish(effect.copy(effectId = ""))
+                    } else invasion.warningDeliveredAtEligibleTick = invasion.eligibleClock(track.eligibleTicks)
                 }
                 EffectKind.MATERIALIZE -> {
                     val wave = invasion.waves[effect.waveIndex]
@@ -353,11 +442,71 @@ class InvasionDirector private constructor(
         }
     }
 
-    private fun mergeStrategicRoutes(observations: List<StrategicRouteObservation>) {
-        observations.sortedBy(StrategicRouteObservation::invasionId).forEach { observation ->
+    private fun mergeStrategicRoutes(frame: DirectorFrame, events: MutableList<DirectorEvent>) {
+        frame.strategicRoutes.sortedBy(StrategicRouteObservation::invasionId).forEach { observation ->
             val invasion = track(observation.playerId).invasion ?: return@forEach
             if (invasion.invasionId != observation.invasionId || invasion.phase != InvasionPhase.APPROACHING) return@forEach
             if (observation.target != invasion.routeTarget) return@forEach
+            val candidate = invasion.departureCandidate
+            if (candidate != null) {
+                val origin = observation.provenOrigin
+                val goal = observation.provenGoal
+                val alternate = if (observation.triedAlternative) departureCandidate(state.worldSeed, invasion.invasionId,
+                    invasion.departureAttempt + 1, observation.target, spec.rules) else null
+                val live = chooseTarget(invasion, frame.players.associateBy(PlayerObservation::playerId))
+                val site = observation.route.lastOrNull()
+                // Reserve one ambush per local party area, including an already waiting party.
+                // Compare both destinations and deployments: opposite approaches to the same
+                // settlement must not create independent traps.
+                val occupied = invasion.kind == EncounterKind.ASSAULT && site != null && goal != null &&
+                    primaryTracks().any { other ->
+                        val reserved = other.invasion?.deployment ?: return@any false
+                        val destination = other.invasion?.routeTarget ?: return@any false
+                        reserved.dimension == site.dimension && (distance(reserved, site) <= spec.rules.groupRadiusBlocks ||
+                            distance(destination, goal) <= spec.rules.groupRadiusBlocks)
+                    }
+                if (occupied || observation.route.isEmpty() || origin == null || goal == null ||
+                    (!withinDepartureSite(candidate, origin) && (alternate == null || !withinDepartureSite(alternate, origin))) ||
+                    !inBand(origin, goal) ||
+                    live?.position == null || live.playerId != invasion.routePursuedPlayerId ||
+                    !live.surfaceEligible || !inBand(origin, live.position) ||
+                    moved(goal, live.position) || abs(goal.y - live.position.y) > 8) {
+                    invasion.lastRouteFailure = if (occupied) "deployment_reserved" else observation.failureReason ?: "stale_departure"
+                    invasion.routeCheckedAtTick = observation.checkedAtTick
+                    invasion.departureAttempt += if (observation.triedAlternative) 2 else 1
+                    if ((occupied || invasion.departureAttempt >= 8) && debugId == null) {
+                        // No dispatch or battle outcome. Free the party so an unexplored region
+                        // cannot permanently reserve participants or starve the other encounter kind.
+                        for (id in invasion.participantPlayerIds) {
+                            val participant = track(id)
+                            participant.joinedInvasionId = null
+                            val retry = participant.eligibleTicks + frame.elapsedTicks + dispatchLead(invasion.kind) +
+                                12 * spec.rules.localApproachRetryTicks
+                            if (invasion.kind == EncounterKind.SCOUT) participant.nextScoutEligibleTick = retry
+                            else participant.nextAssaultEligibleTick = retry
+                        }
+                        track(observation.playerId).invasion = null
+                    } else propose(invasion, observation.target)
+                    return@forEach
+                }
+                val owner = track(observation.playerId)
+                invasion.departureCandidate = null
+                invasion.routeTarget = goal
+                if (invasion.kind == EncounterKind.ASSAULT && debugId == null) invasion.deployment = observation.route.last()
+                val speed = if (invasion.kind == EncounterKind.SCOUT) spec.rules.scoutStrategicMilliBlocksPerTick
+                    else spec.rules.assaultStrategicMilliBlocksPerTick
+                val delay = ceil(1000 * distance(origin, goal) / speed).toLong()
+                val now = invasion.eligibleClock(owner.eligibleTicks) + frame.elapsedTicks
+                invasion.scheduledArrivalEligibleTick = if (invasion.adminExpedited) now
+                    else maxOf(invasion.scheduledArrivalEligibleTick, now + delay)
+                startJourney(invasion, owner, goal, origin)
+                val type = if (invasion.kind == EncounterKind.SCOUT) "scout_started" else "assault_dispatched"
+                events += event(type, invasion.invasionId, "origin=$origin target=$goal")
+            }
+            if (invasion.deployment != null && observation.route.isNotEmpty() && observation.route.last() != invasion.deployment) {
+                invasion.lastRouteFailure = "deployment_changed"
+                return@forEach
+            }
             invasion.strategicRoute = observation.route.toMutableList()
             invasion.strategicRouteIndex = 0
             invasion.routeCheckedAtTick = observation.checkedAtTick
@@ -366,7 +515,7 @@ class InvasionDirector private constructor(
                 invasion.lastRouteFailure = observation.failureReason ?: "no_virtual_route"
                 // Recover a pre-fix, never-established random departure. Never move a known
                 // but blocked origin, a campaign that already had an anchor, or a pursuing force.
-                if (observation.failureReason == "virtual_origin_unknown" && invasion.usedAnchors.isEmpty() &&
+                if (selectDeparture != null && observation.failureReason == "virtual_origin_unknown" && invasion.usedAnchors.isEmpty() &&
                     !invasion.warningIssued && invasion.waves.all { it.queuedMembers == 0 && it.materializedMembers == 0 }) {
                     initializeVirtualJourney(invasion, track(observation.playerId), reconsiderUnknown = true)
                 }
@@ -384,8 +533,17 @@ class InvasionDirector private constructor(
     }
 
     private fun applyCombat(frame: DirectorFrame, events: MutableList<DirectorEvent>) {
-        frame.combat.map(CombatObservation::invasionId).toSet().forEach { id ->
-            find(id)?.let { recordCombatClock(it, resetAfterFrame = frame.elapsedTicks > 0) }
+        frame.combat.forEach { observation ->
+            val invasion = find(observation.invasionId) ?: return@forEach
+            // Environmental damage and fights with wildlife aren't player contact.
+            if (invasion.hunt != null && observation.playerId != null) hunt(invasion.invasionId, contact = true)
+            recordCombatClock(invasion, resetAfterFrame = frame.elapsedTicks > 0)
+            val playerId = observation.playerId ?: return@forEach
+            if (invasion.kind == EncounterKind.ASSAULT && invasion.pillageUntilTick == null &&
+                invasion.phase != InvasionPhase.RETIRING && invasion.waves.any { it.materializedMembers > 0 } &&
+                (playerId in invasion.participantPlayerIds || playerId == invasion.ambushTarget)) {
+                invasion.combatantIds += playerId
+            }
         }
         frame.memberDefeats.distinctBy { it.invasionId to it.memberId }.forEach { defeat ->
             val invasion = find(defeat.invasionId) ?: return@forEach
@@ -401,12 +559,16 @@ class InvasionDirector private constructor(
         frame.targetDeaths.distinct().forEach { death ->
             primaryTracks().firstOrNull { track ->
                 track.invasion?.let { invasion ->
-                    death.playerId in invasion.participantPlayerIds &&
+                    // A planning reservation, travel delay or unacknowledged packet is not a battle.
+                    val deployed = invasion.waves.any { it.materializedMembers > 0 }
+                    deployed && (if (invasion.deployment != null) death.playerId == invasion.ambushTarget
+                        else death.playerId in invasion.participantPlayerIds) &&
                         (death.expectedInvasionId == null || death.expectedInvasionId == invasion.invasionId)
                 } == true
             }?.let {
                 val invasion = it.invasion!!
-                if (invasion.phase == InvasionPhase.RETIRING || invasion.pillageUntilTick != null) return@let
+                if (invasion.phase == InvasionPhase.RETIRING || invasion.pillageUntilTick != null || invasion.hunt?.withdrawing == true) return@let
+                if (invasion.waves.any { it.materializedMembers > 0 }) invasion.combatantIds += death.playerId
                 if (invasion.kind == EncounterKind.ASSAULT &&
                     invasion.waves.sumOf { wave -> wave.materializedMembers } > invasion.defeatedMemberIds.size) {
                     // Only existing attackers remain. Cancel unacknowledged packets and any further approach.
@@ -444,19 +606,25 @@ class InvasionDirector private constructor(
 
     private fun resolve(track: PlayerPressureTrack, outcome: InvasionOutcome, events: MutableList<DirectorEvent>) {
         val invasion = track.invasion ?: return
-        invasion.participantPlayerIds.forEach { id ->
+        releaseGuest(invasion)
+        val guest = invasion.ambushTarget?.takeUnless { it in invasion.participantPlayerIds }
+        // Reschedule the original opportunity, but only the visitor fought a guest ambush.
+        val affected = if (guest != null && outcome != InvasionOutcome.RETIRED)
+            invasion.participantPlayerIds + guest else invasion.participantPlayerIds
+        affected.forEach { id ->
             val participant = track(id)
-            if (invasion.kind == EncounterKind.ASSAULT) {
+            val involved = guest == null || id == guest
+            if (involved && id in invasion.combatantIds && invasion.kind == EncounterKind.ASSAULT) {
                 when (outcome) {
                     InvasionOutcome.CLEARED ->
-                        participant.outcomeAdjustment = (participant.outcomeAdjustment + 1).coerceAtMost(2)
+                        participant.assaultIntensity = (participant.assaultIntensity + 1).coerceAtMost(spec.rules.maximumIntensity)
                     InvasionOutcome.TARGET_DIED ->
-                        participant.outcomeAdjustment = (participant.outcomeAdjustment - 1).coerceAtLeast(-2)
+                        participant.assaultIntensity = (participant.assaultIntensity - 1).coerceAtLeast(0)
                     InvasionOutcome.RETIRED -> Unit
                 }
             }
             participant.joinedInvasionId = null
-            schedule(participant, invasion.kind, if (outcome == InvasionOutcome.TARGET_DIED) spec.rules.deathGraceTicks else 0)
+            schedule(participant, invasion.kind, if (involved && outcome == InvasionOutcome.TARGET_DIED) spec.rules.deathGraceTicks else 0)
             if (invasion.kind == EncounterKind.ASSAULT) schedule(participant, EncounterKind.SCOUT)
         }
         track.invasion = null
@@ -483,7 +651,9 @@ class InvasionDirector private constructor(
                 } else {
                     val id = state.tracks[command.playerId]?.invasion?.invasionId ?: state.tracks[command.playerId]?.joinedInvasionId
                     if (id != null) {
-                        primaryTracks().firstOrNull { it.invasion?.invasionId == id }?.invasion?.participantPlayerIds?.forEach {
+                        val existing = find(id)
+                        existing?.let(::releaseGuest)
+                        existing?.participantPlayerIds?.forEach {
                             state.tracks[it]?.joinedInvasionId = null
                             state.tracks[it]?.invasion = null
                         }
@@ -514,7 +684,10 @@ class InvasionDirector private constructor(
     private fun warningLeadElapsed(invasion: InvasionState): Boolean {
         if (invasion.kind != EncounterKind.ASSAULT || invasion.adminExpedited || debugId != null ||
             invasion.waves.any { it.materializedMembers > 0 }) return true
-        val delivered = invasion.warningDeliveredAtEligibleTick ?: return false
+        // Offline recipients cannot acknowledge an advance warning. Do not replay it as a new
+        // warning on an ambusher's return. A delivered warning always keeps its full lead.
+        val delivered = invasion.warningDeliveredAtEligibleTick ?: return invasion.deployment != null &&
+            invasion.waitingSince != null && state.pendingEffects.values.none { it.invasionId == invasion.invasionId && it.kind == EffectKind.WARN }
         val now = invasion.encounterEligibleTick ?: return false
         return now - delivered >= spec.rules.assaultWarningSurfaceTicks
     }
@@ -524,9 +697,22 @@ class InvasionDirector private constructor(
         return invasion.scheduledArrivalEligibleTick - invasion.eligibleClock(track.eligibleTicks) <= spec.rules.assaultWarningSurfaceTicks
     }
 
+    private fun distance(a: BlockPoint, b: BlockPoint) = hypot(a.x.toDouble() - b.x, a.z.toDouble() - b.z)
+
+    private fun inBand(a: BlockPoint, b: BlockPoint) = a.dimension == b.dimension &&
+        distance(a, b) in spec.rules.strategicOriginMinimumBlocks.toDouble()..spec.rules.strategicOriginMaximumBlocks.toDouble()
+
+    private fun propose(invasion: InvasionState, target: BlockPoint) {
+        invasion.departureCandidate = departureCandidate(state.worldSeed, invasion.invasionId, invasion.departureAttempt, target, spec.rules)
+    }
+
     private fun initializeVirtualJourney(invasion: InvasionState, track: PlayerPressureTrack, reconsiderUnknown: Boolean = false) {
         if (!reconsiderUnknown && invasion.strategicJourneyTotalMilliBlocks > 0L) return
         val target = invasion.routeTarget ?: return
+        if (selectDeparture == null) {
+            if (invasion.departureCandidate == null) propose(invasion, target)
+            return
+        }
         val random = Random(stableSeed(state.worldSeed, invasion.invasionId, "virtual_origin"))
         val distance = random.nextInt(
             spec.rules.strategicOriginMinimumBlocks,
@@ -540,8 +726,12 @@ class InvasionDirector private constructor(
             target.z + (sin(angle) * distance).roundToInt(),
         )
         if (reconsiderUnknown && invasion.strategicOrigin != proposed) return
-        val origin = selectDeparture(target, proposed)
+        val origin = selectDeparture.invoke(target, proposed)
         if (reconsiderUnknown && origin == proposed) return
+        startJourney(invasion, track, target, origin)
+    }
+
+    private fun startJourney(invasion: InvasionState, track: PlayerPressureTrack, target: BlockPoint, origin: BlockPoint) {
         invasion.strategicOrigin = origin
         invasion.strategicPosition = origin
         invasion.strategicJourneyTotalMilliBlocks = maxOf(
@@ -597,7 +787,7 @@ class InvasionDirector private constructor(
     }
     private fun publish(effect: DirectorEffect) {
         val id = "effect:${++state.effectSequence}"
-        state.pendingEffects[id] = effect.copy(effectId = id)
+        state.pendingEffects[id] = effect.copy(effectId = id, force = find(effect.invasionId)?.force ?: effect.force)
     }
     private fun event(type: String, subject: String, detail: String = "") = DirectorEvent(state.tick, type, subject, detail)
 
@@ -605,28 +795,59 @@ class InvasionDirector private constructor(
         private val JSON = Json { encodeDefaults = true }
         fun create(worldSeed: Long, spec: InvasionRuntimeSpec) = restore(DirectorSnapshot(worldSeed = worldSeed), spec)
         internal fun debug(state: DirectorSnapshot, spec: InvasionRuntimeSpec, id: String,
-                           selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint): InvasionDirector {
+                           selectDeparture: ((BlockPoint, BlockPoint) -> BlockPoint)?): InvasionDirector {
             spec.requireValid()
             return InvasionDirector(state, spec, selectDeparture, id)
         }
         fun restore(snapshot: DirectorSnapshot, spec: InvasionRuntimeSpec,
-                    selectDeparture: (BlockPoint, BlockPoint) -> BlockPoint = { _, proposed -> proposed }): InvasionDirector {
+                    selectDeparture: ((BlockPoint, BlockPoint) -> BlockPoint)? = { _, proposed -> proposed }): InvasionDirector {
             spec.requireValid()
             require(snapshot.schemaVersion == DirectorSnapshot.CURRENT_SCHEMA_VERSION)
-            return InvasionDirector(snapshot.detachedCopy(), copy(spec), selectDeparture)
+            val restored = snapshot.detachedCopy()
+            restored.tracks.values.forEach { it.assaultIntensity = it.assaultIntensity.coerceIn(0, spec.rules.maximumIntensity) }
+            return InvasionDirector(restored, copy(spec), selectDeparture)
         }
         private fun copy(spec: InvasionRuntimeSpec): InvasionRuntimeSpec = JSON.decodeFromString(JSON.encodeToString(spec))
+        const val SITE_RADIUS = 8
+        private val siteOffsets = (-SITE_RADIUS..SITE_RADIUS).flatMap { x ->
+            (-SITE_RADIUS..SITE_RADIUS).map { z -> x to z }
+        }.filter { (x, z) -> x * x + z * z <= SITE_RADIUS * SITE_RADIUS }
+            .sortedBy { (x, z) -> x * x + z * z }
+
+        fun withinDepartureSite(site: BlockPoint, point: BlockPoint) = site.dimension == point.dimension &&
+            hypot(site.x.toDouble() - point.x, site.z.toDouble() - point.z) <= SITE_RADIUS
+
+        fun departureColumns(site: BlockPoint, goal: BlockPoint, band: IntRange) = siteOffsets.asSequence()
+            .map { (dx, dz) -> site.copy(x = site.x + dx, z = site.z + dz) }
+            .filter { it.dimension == goal.dimension && hypot(it.x.toDouble() - goal.x, it.z.toDouble() - goal.z) in
+                band.first.toDouble()..band.last.toDouble() }
+
+        fun departureCandidate(seed: Long, id: String, attempt: Int, target: BlockPoint, rules: InvasionRules): BlockPoint {
+            val random = Random(stableSeed(seed, id, "virtual_origin", attempt))
+            val min = rules.strategicOriginMinimumBlocks
+            val max = rules.strategicOriginMaximumBlocks
+            val radius = random.nextInt(min, max + 1)
+            val angle = random.nextDouble() * Math.PI * 2
+            val dx = (cos(angle) * radius).roundToInt()
+            val dz = (sin(angle) * radius).roundToInt()
+            // Rounding a diagonal on either boundary can put the actual column outside the band.
+            return if (hypot(dx.toDouble(), dz.toDouble()) in min.toDouble()..max.toDouble())
+                target.copy(x = target.x + dx, z = target.z + dz) else target.copy(x = target.x + radius)
+        }
+
         internal fun stableSeed(vararg values: Any): Long = values.fold(-3750763034362895579L) { hash, value ->
             value.toString().fold(hash) { next, character -> (next xor character.code.toLong()) * 1099511628211L }
         }
         fun chooseTarget(
             invasion: InvasionState, players: Map<String, PlayerObservation>, requireFamiliar: Boolean = true,
-        ): PlayerObservation? =
-            players[invasion.targetPlayerId]?.takeIf { it.eligible && it.physicallyAvailable && (!requireFamiliar || it.regionFamiliar) }
+        ): PlayerObservation? {
+            invasion.ambushTarget?.let { id -> return players[id]?.takeIf { it.eligible && it.physicallyAvailable } }
+            return players[invasion.targetPlayerId]?.takeIf { it.eligible && it.physicallyAvailable && (!requireFamiliar || it.regionFamiliar) }
                 ?: invasion.participantPlayerIds.asSequence().mapNotNull(players::get)
                     .filter { it.eligible && it.physicallyAvailable && (!requireFamiliar || it.regionFamiliar) }
                     .minWithOrNull(compareBy<PlayerObservation> { distanceSquared(it.position, invasion.routeTarget) }
                         .thenBy { it.playerId })
+        }
 
         private fun moved(a: BlockPoint, b: BlockPoint) =
             a.dimension != b.dimension || maxOf(abs(a.x - b.x), abs(a.z - b.z)) > 16

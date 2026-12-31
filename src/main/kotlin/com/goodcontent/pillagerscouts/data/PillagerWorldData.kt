@@ -1,8 +1,6 @@
 package com.goodcontent.pillagerscouts.data
 
 import com.goodcontent.pillagerscouts.PillagerCampaignsMod
-import com.goodcontent.pillagerscouts.system.CampaignDeparture
-import net.minecraft.server.level.ServerLevel
 import com.goodcontent.pillagerscouts.core.DirectorFrame
 import com.goodcontent.pillagerscouts.core.DirectorSnapshot
 import com.goodcontent.pillagerscouts.core.DirectorTransition
@@ -45,18 +43,13 @@ class PillagerWorldData private constructor(
         setDirty()
     }
 
-    private fun director(spec: InvasionRuntimeSpec) = engine ?: InvasionDirector.restore(restored, spec).also {
+    private fun director(spec: InvasionRuntimeSpec) = engine ?: InvasionDirector.restore(restored, spec, selectDeparture = null).also {
         engine = it
         runtimeRevision = spec.revision
     }
 
-    fun attach(spec: InvasionRuntimeSpec, level: ServerLevel) {
-        if (!isReadOnly() && engine == null) {
-            engine = InvasionDirector.restore(restored, spec) { target, proposed ->
-                CampaignDeparture.select(level, target, proposed, spec.rules.approachMaximumBlocks)
-            }
-            runtimeRevision = spec.revision
-        }
+    fun attach(spec: InvasionRuntimeSpec) {
+        if (!isReadOnly()) director(spec)
     }
 
     fun recordPresence(playerId: String, position: com.goodcontent.pillagerscouts.core.BlockPoint) {
@@ -72,6 +65,7 @@ class PillagerWorldData private constructor(
 
     fun snapshot(): DirectorSnapshot = engine?.snapshot() ?: restored.detachedCopy()
     internal fun snapshotTracks() = engine?.snapshotTracks() ?: restored.snapshotTracks()
+    internal fun hunt(id: String, contact: Boolean = false) = engine?.hunt(id, contact)?.also { if (contact) setDirty() }
     fun isPillaging(id: String): Boolean = engine?.isPillaging(id) ?: restored.tracks.values.any { track ->
         track.invasion?.let { it.invasionId == id && it.pillageUntilTick != null } == true
     }
@@ -99,7 +93,7 @@ class PillagerWorldData private constructor(
     internal fun restoreSnapshot(snapshot: DirectorSnapshot, spec: InvasionRuntimeSpec) {
         check(!isReadOnly()) { "Campaign data is read-only until recovered" }
         restored = snapshot.detachedCopy()
-        engine = InvasionDirector.restore(restored, spec)
+        engine = InvasionDirector.restore(restored, spec, selectDeparture = null)
         runtimeRevision = spec.revision
         setDirty()
     }

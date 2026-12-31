@@ -43,7 +43,7 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
         // Block-position createPath uses a mob-centred searchRange + 8 region. Shrink
         // the search near the loaded edge rather than requiring a full FOLLOW_RANGE halo.
         if (mob.distanceToSqr(target) > MAX_TARGET_DISTANCE_SQUARED) return
-        val budget = budgets.getOrPut(level) { HuntQueryBudget(4) }
+        val budget = budget(level)
         if (!budget.hasRoom(now)) {
             nextAttempt = huntRetryAfterBudgetDenial(now)
             return
@@ -109,5 +109,6 @@ internal class CampaignHuntNavigation(private val mob: Mob) {
     companion object {
         const val MAX_TARGET_DISTANCE_SQUARED = 96.0 * 96.0
         private val budgets = WeakHashMap<ServerLevel, HuntQueryBudget>()
+        fun budget(level: ServerLevel) = budgets.getOrPut(level) { HuntQueryBudget(4) }
     }
 }

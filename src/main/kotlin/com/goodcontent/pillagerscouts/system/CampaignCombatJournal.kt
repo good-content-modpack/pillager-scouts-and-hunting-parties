@@ -15,8 +15,8 @@ internal class CampaignCombatJournal {
         defeats.add(MemberDefeatObservation(invasionId, memberId))
     }
 
-    @Synchronized fun combat(invasionId: String) {
-        combats.add(CombatObservation(invasionId))
+    @Synchronized fun combat(invasionId: String, playerId: String? = null) {
+        combats.add(CombatObservation(invasionId, playerId))
     }
 
     @Synchronized fun died(playerId: String, invasionId: String) {

@@ -12,7 +12,7 @@ class InvasionRunnerTest {
     private val spec = InvasionRuntimeSpec.create(
         InvasionRules(scoutWindowMinTicks = 100, scoutWindowMaxTicks = 100,
             assaultWindowMinTicks = 1_000, assaultWindowMaxTicks = 1_000,
-            assaultWarningSurfaceTicks = 20, timeTierTicks = 1_000,
+            assaultWarningSurfaceTicks = 20,
             approachMinimumBlocks = 48, approachMaximumBlocks = 72),
         listOf(
             RecruitSpec("minecraft:pillager", 2, 0, RecruitRole.RANGED, 4),
