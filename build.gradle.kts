@@ -51,6 +51,8 @@ val nativeGameTestDirectory = layout.buildDirectory.dir("gametest/${UUID.randomU
 // Opt-in, nonshipping normal-world regression. A seed never selects an existing save.
 val probeSeed = providers.gradleProperty("campaignTestSeed").orNull?.toLong()
 val probeKind = providers.gradleProperty("campaignTestKind").getOrElse("assault")
+val probeNatural = providers.gradleProperty("campaignTestNatural").getOrElse("false").toBooleanStrict()
+val probeRestart = providers.gradleProperty("campaignTestRestart").getOrElse("false").toBooleanStrict()
 val probeDirectory = layout.buildDirectory.dir("seed-probe/${UUID.randomUUID()}").get().asFile
 val probeSources = probeSeed?.let {
     sourceSets.create("seedProbe") {
@@ -88,6 +90,8 @@ minecraft {
             if (probeSeed == null) property("pillager_scouts.harness", "true")
             else {
                 property("probe.kind", probeKind)
+                property("probe.natural", probeNatural.toString())
+                property("probe.restart", probeRestart.toString())
                 property("probe.empty", providers.gradleProperty("campaignTestEmpty").getOrElse("false"))
                 property("probe.handoff", providers.gradleProperty("campaignTestHandoff").getOrElse("false"))
             }
@@ -283,15 +287,40 @@ tasks.withType<JavaExec>().configureEach {
             doFirst {
                 require(probeKind in setOf("assault", "scout"))
                 require(providers.gradleProperty("acceptMinecraftEula").orNull == "true")
-                check(!probeDirectory.resolve("world").exists())
+                require(!probeNatural || probeKind == "scout") { "The first naturally due encounter must be a Hunting Party" }
+                if (probeNatural || probeRestart) {
+                    require(listOf("campaignTestEmpty", "campaignTestHandoff").none {
+                        providers.gradleProperty(it).getOrElse("false").toBoolean()
+                    }) { "Natural delivery and restart require the original defender and an explored route" }
+                }
+                check(!probeDirectory.resolve("world").exists() && !probeDirectory.resolve("checkpoint.txt").exists())
                 probeDirectory.mkdirs()
                 probeDirectory.resolve("eula.txt").writeText("eula=true\n")
                 probeDirectory.resolve("server.properties").writeText("level-seed=$probeSeed\nlevel-type=minecraft:normal\nserver-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nview-distance=10\nsimulation-distance=10\n")
                 logger.lifecycle("Campaign seed probe: $probeDirectory")
             }
             doLast {
-                check(probeDirectory.resolve("result.txt").readText().startsWith("PASS seed=$probeSeed kind=$probeKind ")) {
+                val expected = "PASS seed=$probeSeed kind=$probeKind "
+                check(probeDirectory.resolve("result.txt").readText().startsWith(expected)) {
                     "Campaign did not materialize: $probeDirectory"
+                }
+                if (probeRestart) {
+                    // Relaunch only this invocation's fresh world, after the first JVM exits cleanly.
+                    check(workingDir.canonicalFile == probeDirectory.canonicalFile)
+                    check(probeDirectory.resolve("world/level.dat").isFile && probeDirectory.resolve("checkpoint.txt").isFile)
+                    val result = probeDirectory.resolve("restart-result.txt")
+                    check(!result.exists())
+                    val first = this@configureEach
+                    project.javaexec {
+                        first.copyTo(this)
+                        executable = first.javaLauncher.get().executablePath.asFile.absolutePath
+                        mainClass.set(first.mainClass)
+                        classpath = first.classpath
+                        args(first.args.orEmpty())
+                        workingDir(probeDirectory)
+                        systemProperty("probe.resume", "true")
+                    }
+                    check(result.readText().startsWith(expected)) { "Campaign did not survive restart: $probeDirectory" }
                 }
             }
         }

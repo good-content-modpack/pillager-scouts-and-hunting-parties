@@ -102,6 +102,10 @@ object IncursionGameTests {
                 val unit = plan.members.single { it.memberId == InvasionRuntime.memberId(mob) }
                 helper.assertTrue(IncursionCombat.id(mob) == unit.recruitId && mob.target === defender &&
                     mob.persistentData.getString(IncursionCombat.FORCE) == force.name, "$id wrong recruit or provenance: $mob")
+                if (mob is net.minecraft.world.entity.raid.Raider) {
+                    helper.assertTrue(mob.goalSelector.availableGoals.none { it.goal.javaClass.simpleName == "HoldGroundAttackGoal" },
+                        "$id retained a native target broadcaster: $mob")
+                }
                 if (unit.recruitId == IncursionUnit.PILLAGER.id) {
                     val basic = tier == 0 || unit.basicCrossbow
                     helper.assertTrue(if (basic) mob.mainHandItem.`is`(Items.CROSSBOW)
@@ -155,6 +159,38 @@ object IncursionGameTests {
     }
 
     @JvmStatic
+    @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena", batch = "regional_canopy", timeoutTicks = 120)
+    fun enderlingPacketSkipsLowCanopyBeforeCommitting(helper: GameTestHelper) {
+        val level = helper.level
+        val base = helper.absolutePos(BlockPos(8, 2, 16))
+        for (x in -6..21) for (z in -6..6) {
+            level.setBlockAndUpdate(base.offset(x, -1, z), Blocks.STONE.defaultBlockState())
+            for (y in 0..3) level.setBlockAndUpdate(base.offset(x, y, z),
+                (if (x <= 5 && y == 2) Blocks.STONE else Blocks.AIR).defaultBlockState())
+        }
+        val origin = BlockPoint("minecraft:overworld", base.x, base.y, base.z)
+        val target = origin.copy(x = base.x + 16)
+        val request = VirtualCampaignRouting.Request("canopy", "canopy:assault", origin, target, "canopy")
+        val plan = RegionalRoster.plan(InvasionRoster.runtimeSpec(), IncursionForce.ENDERLINGS, EncounterKind.ASSAULT, 0, 0, 16)
+        val types = requireNotNull(InvasionRuntime.packetTypes(plan.members.take(6), true))
+        helper.assertTrue(LoadedSpawnChecks.packetPositions(level, base, List(6) { EntityType.PILLAGER }).size == 6,
+            "The first site must admit an ordinary Pillager packet")
+        helper.assertTrue(LoadedSpawnChecks.packetPositions(level, base, types).isEmpty(),
+            "Two air blocks must not admit tall Enderlings")
+        try {
+            VirtualCampaignRouting.enqueue(level, request, target, VirtualCampaignRouting.Band(8, 16), emptyList(), types)
+            repeat(32) { VirtualCampaignRouting.tick() }
+            val anchor = VirtualCampaignRouting.poll(request)?.route?.singleOrNull() ?: error("No full packet site past canopy")
+            val pos = BlockPos(anchor.x, anchor.y, anchor.z)
+            helper.assertTrue(anchor.x > origin.x && LoadedSpawnChecks.packetPositions(level, pos, types).size == 6,
+                "A fixed deployment must fit the selected packet on its witness, not just the default body")
+        } finally {
+            VirtualCampaignRouting.discard(request.id)
+        }
+        helper.succeed()
+    }
+
+    @JvmStatic
     @GameTest(templateNamespace = PillagerCampaignsMod.MOD_ID, template = "wide_arena", batch = "regional_hunts", timeoutTicks = 240)
     fun eachHuntSwitchesToTraderAndBreaksContact(helper: GameTestHelper) {
         val a = Arena(helper)
@@ -197,11 +233,15 @@ object IncursionGameTests {
                 if (tick == 1) {
                     helper.assertTrue(party.nextPotion == 0L, "Stationary defenders must not be slowed")
                     a.partner.moveTo(a.partner.x - 0.6, a.partner.y, a.partner.z)
+                    // Simulate a patrol shouting after this party has already been disarmed.
+                    a.members.filterIsInstance<net.minecraft.world.entity.raid.Raider>().forEach { it.isAggressive = true }
                 }
                 if (tick >= 2) for (mob in a.members) {
                     mob.target = a.partner
                     helper.assertTrue(IncursionCombat.escaping(mob) && mob.target == null && !mob.isAggressive,
-                        "$force resumed combat during retreat")
+                        "$force resumed combat during retreat: ${IncursionCombat.id(mob)} tick=$tick age=${mob.tickCount} " +
+                            "target=${mob.target} aggressive=${mob.isAggressive} fleeing=${IncursionCombat.escaping(mob)} " +
+                            "alive=${mob.isAlive} party=$party")
                 }
                 if (tick == 3) {
                     val potions = a.level.getEntitiesOfClass(ThrownPotion::class.java, AABB(a.base).inflate(20.0))

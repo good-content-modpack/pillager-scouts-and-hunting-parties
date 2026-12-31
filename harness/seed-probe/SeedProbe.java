@@ -2,6 +2,11 @@ package com.goodcontent.pillagerscouts.probe;
 
 import com.goodcontent.pillagerscouts.core.BlockPoint;
 import com.goodcontent.pillagerscouts.core.InvasionDirector;
+import com.goodcontent.pillagerscouts.core.InvasionState;
+import com.goodcontent.pillagerscouts.core.IncursionForce;
+import com.goodcontent.pillagerscouts.core.RegionalPresence;
+import net.minecraft.world.entity.Mob;
+import net.minecraftforge.registries.ForgeRegistries;
 import com.goodcontent.pillagerscouts.PillagerCampaignsConfig;
 import com.goodcontent.pillagerscouts.system.VirtualCampaignRouting;
 import net.minecraft.world.level.ChunkPos;
@@ -46,6 +51,11 @@ public final class SeedProbe {
     private static volatile boolean loadedRemote;
     private static final boolean EMPTY = Boolean.getBoolean("probe.empty");
     private static final boolean HANDOFF = Boolean.getBoolean("probe.handoff");
+    private static final boolean NATURAL = Boolean.getBoolean("probe.natural");
+    private static final boolean RESTART = Boolean.getBoolean("probe.restart");
+    private static final boolean RESUME = RESTART && Boolean.getBoolean("probe.resume");
+    private static final Path CHECKPOINT = Path.of("checkpoint.txt");
+    private static boolean monitoring;
     private static int departed;
     private static final java.util.ArrayDeque<java.util.concurrent.CompletableFuture<Boolean>> generating = new java.util.ArrayDeque<>();
     private static BlockPoint committed;
@@ -56,7 +66,7 @@ public final class SeedProbe {
 
     @SubscribeEvent
     public static void onLoad(ChunkEvent.Load event) {
-        if (dispatch > 0 && event.getLevel() instanceof ServerLevel level && level == player.serverLevel()) {
+        if (monitoring && event.getLevel() instanceof ServerLevel level && level == player.serverLevel()) {
             var pos = event.getChunk().getPos();
             if (Math.hypot(pos.getMiddleBlockX() - target.getX(), pos.getMiddleBlockZ() - target.getZ()) > 400)
                 loadedRemote = true;
@@ -89,6 +99,11 @@ public final class SeedProbe {
         var level = server.overworld();
         var data = PillagerWorldData.Companion.get(server);
         ++tick;
+        if (tick == 1 && NATURAL && !RESUME) {
+            // Keep the idle Survival target alive through the overnight wait. No changes to
+            // campaign rules, eligibility, game time, weather, terrain or player health.
+            server.getGameRules().getRule(net.minecraft.world.level.GameRules.RULE_DOMOBSPAWNING).set(false, server);
+        }
         if (tick == 3) {
             var profile = new GameProfile(UUID.nameUUIDFromBytes("SeedProbe".getBytes(java.nio.charset.StandardCharsets.UTF_8)), "SeedProbe");
             player = new ServerPlayer(server, level, profile);
@@ -96,6 +111,10 @@ public final class SeedProbe {
             new EmbeddedChannel(connection);
             server.getPlayerList().placeNewPlayer(connection, player);
             player.setGameMode(GameType.SURVIVAL);
+        }
+        if (RESUME) {
+            if (tick >= 3) verifyRestart(server, data);
+            return;
         }
         if (tick == 25) {
             var ground = nearestGround(level);
@@ -124,10 +143,14 @@ public final class SeedProbe {
             return;
         }
         if (dispatch == 0) {
-            if (tick > 6000) { finish(server, false, "fixture_unload_timeout"); return; }
-            if (remote.stream().anyMatch(c -> level.getChunkSource().getChunkNow(c.x, c.z) != null)) return;
+            if (NATURAL && (!player.isAlive() || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL)) {
+                finish(server, false, "lost_survival_target"); return;
+            }
+            if (monitoring && loadedRemote) { finish(server, false, "remote_load_before_dispatch"); return; }
+            if (!monitoring && tick > 6000) { finish(server, false, "fixture_unload_timeout"); return; }
+            if (!monitoring && remote.stream().anyMatch(c -> level.getChunkSource().getChunkNow(c.x, c.z) != null)) return;
             // Wait for the explored columns, without synchronously flushing an entire world in one tick.
-            if (!EMPTY) {
+            if (!monitoring && !EMPTY) {
                 if (saved == null) {
                     saved = java.util.concurrent.CompletableFuture.completedFuture(true);
                     for (var pos : remote) saved = saved.thenCombine(level.getChunkSource().chunkMap.read(pos),
@@ -137,10 +160,22 @@ public final class SeedProbe {
                 if (!saved.isDone()) return;
                 if (!saved.join()) { saved = null; return; }
             }
+            monitoring = true;
+            if (NATURAL) {
+                if (tick > RegionalPresence.REQUIRED_TICKS + 1200) { finish(server, false, "natural_dispatch_timeout"); return; }
+                if (tick % 10 != 0) return;
+                var owner = data.snapshot().getTracks().get(player.getStringUUID());
+                if (owner == null || owner.getInvasion() == null) return;
+                if (tick - 2 < RegionalPresence.REQUIRED_TICKS || owner.getInvasion().getAdminExpedited()
+                        || !data.regionFamiliar(player.getStringUUID(), target)) {
+                    finish(server, false, "premature_or_forced_dispatch"); return;
+                }
+            } else {
+                // Accelerate only the regional-presence prerequisite and dispatch timer.
+                for (int i = 0; i < 36000; i++) data.recordPresence(player.getStringUUID(), target);
+                server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), "pillager_scouts force " + KIND + " SeedProbe");
+            }
             dispatch = tick;
-            // Accelerate only the regional-presence prerequisite and dispatch timer.
-            for (int i = 0; i < 36000; i++) data.recordPresence(player.getStringUUID(), target);
-            server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), "pillager_scouts force " + KIND + " SeedProbe");
         }
         long now = System.nanoTime();
         if (priorTick != 0) {
@@ -189,7 +224,8 @@ public final class SeedProbe {
                 finish(server, pending && invasion.getDepartureAttempt() >= 3, "empty attempts=" + invasion.getDepartureAttempt() + " origin=" + origin + " reason=" + invasion.getLastRouteFailure());
             return;
         }
-        if (!pass && tick - dispatch < 3600) return;
+        // An unforced party still has to cover 512–768 blocks at the configured travel speed.
+        if (!pass && tick - dispatch < (NATURAL ? 18_000 : 3600)) return;
         var anchor = invasion.getValidatedAnchor();
         double distance = origin == null ? 0 : Math.hypot(origin.getX() - target.getX(), origin.getZ() - target.getZ());
         int band = anchor == null ? 0 : Math.max(Math.abs(anchor.getX() - target.getX()), Math.abs(anchor.getZ() - target.getZ()));
@@ -198,11 +234,45 @@ public final class SeedProbe {
                 && remote.contains(new ChunkPos(origin.getX() >> 4, origin.getZ() >> 4))
                 && !path.isEmpty() && path.get(0).equals(new BlockPos(origin.getX(), origin.getY(), origin.getZ()))
                 && path.get(path.size()-1).equals(new BlockPos(anchor.getX(), anchor.getY(), anchor.getZ()));
-        finish(server, pass && proved, "biome=" + level.getBiome(player.blockPosition()).unwrapKey().orElseThrow().location()
+        if (NATURAL && pass && track.getEligibleTicks() < invasion.getScheduledArrivalEligibleTick()) {
+            finish(server, false, "arrived_before_scheduled_travel"); return;
+        }
+        boolean regional = invasion.getForce() == IncursionForce.Companion.at(level.getSeed(), target.getX(), target.getZ());
+        if (pass && proved && regional && RESTART) {
+            Files.writeString(CHECKPOINT, checkpoint(invasion, live), java.nio.file.StandardOpenOption.CREATE_NEW);
+        }
+        finish(server, pass && proved && regional, "natural=" + NATURAL + " dispatch=" + dispatch + " force=" + invasion.getForce()
+                + " biome=" + level.getBiome(player.blockPosition()).unwrapKey().orElseThrow().location()
                 + " distance=" + distance + " band=" + band + " marks=" + path.size() + " loadedRemote=" + loadedRemote
                 + " attempt=" + invasion.getDepartureAttempt() + " target=" + player.blockPosition() + " origin=" + origin
                 + " anchor=" + invasion.getValidatedAnchor() + " live=" + live.size() + " planned=" + wave.getMembers().size()
                 + " handoff=" + HANDOFF + " reason=" + invasion.getLastRouteFailure());
+    }
+
+    // Compare immutable plans (including later waves and crossbow assignments) and actual
+    // member identities. Do not require timers, mutable item NBT or positions to stand still.
+    private static String checkpoint(InvasionState invasion, List<Mob> live) {
+        var members = live.stream().map(m -> InvasionRuntime.INSTANCE.memberId(m) + "=" + m.getStringUUID()
+                + ":" + ForgeRegistries.ENTITY_TYPES.getKey(m.getType())
+                + ":" + ForgeRegistries.ITEMS.getKey(m.getMainHandItem().getItem())).sorted().toList();
+        return invasion.getInvasionId() + " " + invasion.getForce() + " " + invasion.getIntensity()
+                + " " + invasion.getStrategicOrigin() + " " + invasion.getDeployment() + " " + invasion.getCurrentWave()
+                + "\n" + invasion.getMembers() + "\n" + members;
+    }
+
+    private static void verifyRestart(MinecraftServer server, PillagerWorldData data) throws IOException {
+        var owner = data.snapshot().getTracks().get(player.getStringUUID());
+        if (data.isReadOnly() || owner == null || owner.getInvasion() == null) {
+            finish(server, false, "lost_saved_encounter"); return;
+        }
+        var invasion = owner.getInvasion();
+        var live = InvasionRuntime.INSTANCE.liveMembers(server, invasion.getInvasionId());
+        if (!live.isEmpty() && live.stream().allMatch(m -> m.getTarget() == player)
+                && Files.readString(CHECKPOINT).equals(checkpoint(invasion, live))) {
+            finish(server, true, "restart force=" + invasion.getForce() + " live=" + live.size());
+        } else if (tick >= 400) {
+            finish(server, false, "restart_mismatch " + checkpoint(invasion, live));
+        }
     }
 
     private static void finish(MinecraftServer server, boolean pass, String detail) throws IOException {
@@ -210,7 +280,7 @@ public final class SeedProbe {
         var result = (pass ? "PASS" : "FAIL") + " seed=" + server.overworld().getSeed() + " kind=" + KIND + " tick=" + tick + " " + detail;
         result += " meanIntervalUs=" + totalTicks / Math.max(1, measured) / 1000 + " maxIntervalUs=" + worstTick / 1000
                 + " peakUsedMiB=" + (peakHeap >> 20);
-        Files.writeString(Path.of("result.txt"), result + "\n");
+        Files.writeString(Path.of(RESUME ? "restart-result.txt" : "result.txt"), result + "\n", java.nio.file.StandardOpenOption.CREATE_NEW);
         System.out.println(result);
         server.halt(false);
     }

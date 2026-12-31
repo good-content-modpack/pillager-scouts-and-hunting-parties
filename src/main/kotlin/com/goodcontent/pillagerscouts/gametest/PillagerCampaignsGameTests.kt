@@ -97,7 +97,7 @@ object PillagerCampaignsGameTests {
                 val target = invasion.routeTarget!!
                 stageArenaJourney(invasion, origin)
                 VirtualCampaignRouting.enqueue(helper.level, VirtualCampaignRouting.Request(id, run.id, origin, target, id),
-                    target, VirtualCampaignRouting.Band(8, 8), emptyList(), 6)
+                    target, VirtualCampaignRouting.Band(8, 8), emptyList(), List(6) { EntityType.PILLAGER })
             }
             if (invasion.warningIssued && !advanced) {
                 advanced = true
@@ -717,7 +717,7 @@ object PillagerCampaignsGameTests {
             data.restoreSnapshot(staged, InvasionRoster.runtimeSpec())
             val request = VirtualCampaignRouting.Request(id, invasionId,
                 BlockPoint(target.dimension, base.x + 1, base.y, base.z + 7), target, id)
-            VirtualCampaignRouting.enqueue(level, request, target, VirtualCampaignRouting.Band(8, 8), emptyList(), 6)
+            VirtualCampaignRouting.enqueue(level, request, target, VirtualCampaignRouting.Band(8, 8), emptyList(), List(6) { EntityType.PILLAGER })
             repeat(4) { VirtualCampaignRouting.tick() }
             val anchor = VirtualCampaignRouting.poll(request)?.route?.singleOrNull()
                 ?: error("Open connected fixture did not obtain its shared proof")
@@ -811,7 +811,7 @@ object PillagerCampaignsGameTests {
                 invasionId, EncounterKind.ASSAULT, id, listOf(id), 0, listOf(WavePlan(0, 6, members)), phase = InvasionPhase.ACTIVE)
             data.restoreSnapshot(staged, InvasionRoster.runtimeSpec())
             fun prepare(): DirectorEffect {
-                VirtualCampaignRouting.enqueue(level, request, target, VirtualCampaignRouting.Band(8, 8), emptyList(), members.size)
+                VirtualCampaignRouting.enqueue(level, request, target, VirtualCampaignRouting.Band(8, 8), emptyList(), List(members.size) { EntityType.PILLAGER })
                 repeat(4) { VirtualCampaignRouting.tick() }
                 val anchor = VirtualCampaignRouting.poll(request)?.route?.singleOrNull()
                     ?: error("Open connected fixture did not obtain a full-route proof")
@@ -1146,7 +1146,7 @@ object PillagerCampaignsGameTests {
         data.restoreSnapshot(staged, runtime)
         VirtualCampaignRouting.enqueue(helper.level,
             VirtualCampaignRouting.Request(playerId, invasionId, origin, targetPoint, playerId), targetPoint,
-            VirtualCampaignRouting.Band(8, 8), emptyList(), minOf(memberCount, 6))
+            VirtualCampaignRouting.Band(8, 8), emptyList(), List(minOf(memberCount, 6)) { EntityType.PILLAGER })
         repeat(4) { VirtualCampaignRouting.tick() }
         PillagerCampaignsEvents.advance(helper.level.server, 0, playersOverride = listOf(player))
         var dispatches = 0
@@ -1243,17 +1243,21 @@ object PillagerCampaignsGameTests {
         val saved = VirtualCampaignTerrain(level, 1)
         var unloaded = false
         helper.onEachTick {
-            if (!unloaded) unloaded = level.chunkSource.getChunkNow(chunk.x, chunk.z) == null
-            if (unloaded) {
-                helper.assertTrue(level.chunkSource.getChunkNow(chunk.x, chunk.z) == null,
-                    "Reading the edited chunk must not reload it")
-                saved.beginSlice()
-                val cell = saved.cell(sample)
-                if (cell == VirtualReachability.Cell.PENDING) return@onEachTick
-                helper.assertTrue(cell == VirtualReachability.Cell.SUPPORT && saved.liveReads == 0 && saved.savedReads == 1,
-                    "The 3D navigator must read the actual edit from the saved palette")
-                helper.succeed()
+            if (!unloaded) {
+                if (level.chunkSource.getChunkNow(chunk.x, chunk.z) != null) return@onEachTick
+                // Unloading queues further region writes after the live save. As in the tunnel
+                // fixture, drain those writes outside the navigator before measuring its reads.
+                level.chunkSource.chunkMap.flushWorker()
+                unloaded = true
             }
+            helper.assertTrue(level.chunkSource.getChunkNow(chunk.x, chunk.z) == null,
+                "Reading the edited chunk must not reload it")
+            saved.beginSlice()
+            val cell = saved.cell(sample)
+            if (cell == VirtualReachability.Cell.PENDING) return@onEachTick
+            helper.assertTrue(cell == VirtualReachability.Cell.SUPPORT && saved.liveReads == 0 && saved.savedReads == 1,
+                "The 3D navigator must read the actual edit from the saved palette")
+            helper.succeed()
         }
     }
 

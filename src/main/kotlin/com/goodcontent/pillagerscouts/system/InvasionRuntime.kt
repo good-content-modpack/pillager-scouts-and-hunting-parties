@@ -4,6 +4,7 @@ import com.goodcontent.pillagerscouts.PillagerCampaignsMod
 import com.goodcontent.pillagerscouts.CampaignDebug
 import com.goodcontent.pillagerscouts.PillagerCampaignsConfig
 import com.goodcontent.pillagerscouts.core.InvasionRules
+import com.goodcontent.pillagerscouts.core.MemberPlan
 import com.goodcontent.pillagerscouts.core.BlockPoint
 import com.goodcontent.pillagerscouts.core.DirectorEffect
 import com.goodcontent.pillagerscouts.core.EffectKind
@@ -23,6 +24,7 @@ import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.EquipmentSlot
+import net.minecraft.world.entity.EntityType
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.Mob
 import net.minecraft.world.entity.MobSpawnType
@@ -207,6 +209,18 @@ object InvasionRuntime {
         }
     }
 
+    // Old saved tier-zero waves can still reference an archer from the previous roster.
+    // Resolve it identically for witness selection and insertion without changing saved IDs.
+    private fun recruitId(member: MemberPlan, firstTier: Boolean) =
+        if (firstTier && member.recruitId == "takesapillage:archer") "minecraft:pillager" else member.recruitId
+
+    internal fun packetTypes(members: List<MemberPlan>, firstTier: Boolean): List<EntityType<*>>? =
+        members.map { member ->
+            val id = ResourceLocation.tryParse(recruitId(member, firstTier)) ?: return null
+            if (!ForgeRegistries.ENTITY_TYPES.containsKey(id)) return null
+            ForgeRegistries.ENTITY_TYPES.getValue(id) ?: return null
+        }
+
     private fun materializePacket(level: ServerLevel, target: ServerPlayer, effect: DirectorEffect, rules: InvasionRules,
                                   notifications: MutableList<() -> Unit>, commits: CampaignCommitBudget, tick: Long): Boolean? {
         val server = level.server
@@ -238,21 +252,8 @@ object InvasionRuntime {
         // Resolve the persisted encounter tier rather than inferring it from wave index: later
         // intensity tiers also have a first wave, and retries keep the same saved invasion.
         val firstTier = invasion.intensity == 0
-        // Old saved tier-zero waves can still reference an archer from the previous roster.
-        // Materialize it as a native-crossbow pillager without changing saved member IDs.
-        fun recruitId(member: com.goodcontent.pillagerscouts.core.MemberPlan) =
-            if (firstTier && member.recruitId == "takesapillage:archer") "minecraft:pillager" else member.recruitId
-
-        val types = missing.map { ForgeRegistries.ENTITY_TYPES.getValue(ResourceLocation(recruitId(it)))
-            ?: return rejected(level, effect, "missing_provider") }
-        val occupied = mutableListOf<net.minecraft.world.phys.AABB>()
-        val positions = LoadedSpawnChecks.memberPositions(level, anchorPos, missing.size) { i, pos ->
-            val box = types[i].dimensions.makeBoundingBox(pos.x + 0.5, pos.y.toDouble(), pos.z + 0.5)
-            if (occupied.any { it.intersects(box) } || !level.isPositionEntityTicking(pos) ||
-                !level.worldBorder.isWithinBounds(box) || !level.noCollision(box) || level.containsAnyLiquid(box) ||
-                level.getEntitiesOfClass(LivingEntity::class.java, box).isNotEmpty()) false
-            else { occupied += box; true }
-        }
+        val types = packetTypes(missing, firstTier) ?: return rejected(level, effect, "missing_provider")
+        val positions = LoadedSpawnChecks.packetPositions(level, anchorPos, types)
         if (positions.size != missing.size) return rejected(level, effect, "insufficient_positions")
         // Suppress the defending group, not just its owner. Keep the original target
         // tag as fallback and never recruit bystanders or expose a silent visitor ambush.
@@ -263,7 +264,7 @@ object InvasionRuntime {
         val joined = mutableListOf<Mob>()
         fun insert() = insertCampaignPacket(missing.zip(positions),
             create = { (member, _) ->
-                val id = ResourceLocation.tryParse(recruitId(member))
+                val id = ResourceLocation.tryParse(recruitId(member, firstTier))
                 if (id == null || !ForgeRegistries.ENTITY_TYPES.containsKey(id)) null
                 else ForgeRegistries.ENTITY_TYPES.getValue(id)?.create(level) as? Mob
             },
@@ -291,7 +292,7 @@ object InvasionRuntime {
                     // armor inherited from optional recruits' finalizeSpawn equipment.
                     EquipmentSlot.values().filter { it.type == EquipmentSlot.Type.ARMOR || it == EquipmentSlot.OFFHAND }
                         .forEach { mob.setItemSlot(it, ItemStack.EMPTY) }
-                    when (recruitId(member)) {
+                    when (recruitId(member, firstTier)) {
                         "minecraft:pillager" -> mob.setItemSlot(EquipmentSlot.MAINHAND, ItemStack(Items.CROSSBOW))
                         "takesapillage:skirmisher" -> mob.setItemSlot(EquipmentSlot.MAINHAND, ItemStack(Items.STONE_SWORD))
                     }
@@ -324,7 +325,7 @@ object InvasionRuntime {
             packet.error?.let { error ->
                 warnDiagnostic {
                     PillagerCampaignsMod.LOGGER.warn("Campaign packet rejected at {} for recruits {} ({}).",
-                        reason, missing.map(::recruitId).distinct(), error.javaClass.simpleName)
+                        reason, missing.map { recruitId(it, firstTier) }.distinct(), error.javaClass.simpleName)
                 }
             }
             return rejected(level, effect, reason)

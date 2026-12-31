@@ -242,8 +242,11 @@ object PillagerCampaignsEvents {
             val wave = invasion.waves[invasion.currentWave]
             val packetSize = minOf(wave.members.size - wave.queuedMembers, 6 * invasion.participantPlayerIds.size,
                 rules.maximumSpawnsPerTick, rules.maximumSpawnsPerSecond).coerceAtLeast(1)
+            val next = wave.members.drop(wave.queuedMembers).take(packetSize)
+            if (next.isEmpty()) return@mapNotNull null
+            val types = InvasionRuntime.packetTypes(next, invasion.intensity == 0) ?: return@mapNotNull null
             VirtualCampaignRouting.enqueue(server.overworld(), request, goal, band,
-                if (site == null) invasion.usedAnchors else emptyList(), packetSize)
+                if (site == null) invasion.usedAnchors else emptyList(), types)
             null
         }
     }

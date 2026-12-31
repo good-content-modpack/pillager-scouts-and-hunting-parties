@@ -11,6 +11,7 @@ import com.goodcontent.pillagercampaigns.core.VirtualReachability.Point
 import com.goodcontent.pillagercampaigns.core.VirtualReachability.Result
 import com.goodcontent.pillagercampaigns.core.WitnessSpawnCursor
 import net.minecraft.core.BlockPos
+import net.minecraft.world.entity.EntityType
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
 import java.util.concurrent.Executors
@@ -116,11 +117,12 @@ internal object VirtualCampaignRouting {
     }
 
     fun enqueue(level: ServerLevel, request: Request, goal: BlockPoint, band: Band,
-                excluded: List<BlockPoint>, packetSize: Int) {
+                excluded: List<BlockPoint>, packet: List<EntityType<*>>) {
+        require(packet.isNotEmpty())
         check(hasCapacity() && !busy(request))
         proofs.remove(request.id)
         jobs[request.id] = Round(request) { origin ->
-            Job(level, request.copy(origin = origin), goal, band, excluded, packetSize)
+            Job(level, request.copy(origin = origin), goal, band, excluded, packet)
         }
         PillagerCampaignsMod.LOGGER.debug("VIRTUAL_APPROACH queued id={} origin={} target={} band={}",
             request.id, request.origin, goal, band)
@@ -313,7 +315,7 @@ internal object VirtualCampaignRouting {
 
     private class Job(
         val level: ServerLevel, val request: Request, private val goal: BlockPoint, private val band: Band,
-        private val excluded: List<BlockPoint>, private val packetSize: Int,
+        private val excluded: List<BlockPoint>, private val packet: List<EntityType<*>>,
     ) {
         val view = VirtualCampaignTerrain(level, MAX_SAVED_CHUNKS, shared = true)
         private val target = goal.toPoint()
@@ -403,9 +405,7 @@ internal object VirtualCampaignRouting {
                 preflight = { step -> (band.max != 0 || step == target) && level.isPositionEntityTicking(step.blockPos()) &&
                     excluded.none { it.x == step.x && it.z == step.z } },
                 validate = { step -> LoadedSpawnChecks.loadedRectangle(level, step.blockPos(), targetBlock) &&
-                    LoadedSpawnChecks.memberPositions(level, step.blockPos(), packetSize).let { packet ->
-                        packet.size == packetSize && packet.all(level::isPositionEntityTicking)
-                    } })
+                    LoadedSpawnChecks.packetPositions(level, step.blockPos(), packet).size == packet.size })
             if (anchor != null) return Outcome(Proof(level, request, goal, anchor.toBlockPoint(goal.dimension), path, bounds))
             return if (cursor.exhausted) Outcome(reason = "virtual_connected_no_spawn_on_witness") else null
         }

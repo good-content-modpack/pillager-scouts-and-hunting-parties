@@ -20,6 +20,7 @@ import net.minecraft.world.entity.ai.goal.MeleeAttackGoal
 import net.minecraft.world.entity.monster.EnderMan
 import net.minecraft.world.entity.npc.WanderingTrader
 import net.minecraft.world.entity.projectile.ThrownPotion
+import net.minecraft.world.entity.raid.Raider
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.item.alchemy.PotionUtils
@@ -100,7 +101,14 @@ internal object IncursionCombat {
         // Vanilla target selectors run after LivingTickEvent and can replace the assigned
         // defender with a trader even before resistance. Keep combat and movement native,
         // but give the encounter exclusive ownership of target selection and retaliation.
-        if (mob.persistentData.hasUUID(InvasionRuntime.TARGET_TAG)) mob.targetSelector.removeAllGoals { true }
+        if (mob.persistentData.hasUUID(InvasionRuntime.TARGET_TAG)) {
+            mob.targetSelector.removeAllGoals { true }
+            // This protected vanilla goal is in the *movement* selector. Its stop() shouts
+            // a target to allied raiders and sets them aggressive even if targeting is vetoed.
+            if (mob is Raider) mob.goalSelector.removeAllGoals {
+                it.javaClass.enclosingClass == Raider::class.java && it.javaClass.simpleName == "HoldGroundAttackGoal"
+            }
+        }
         if (id(mob) == IncursionUnit.SKIRMISHER.id && mob is PathfinderMob &&
             mob.goalSelector.availableGoals.none { it.goal is SkirmisherAttack }) {
             mob.goalSelector.removeAllGoals { it is MeleeAttackGoal }
@@ -129,6 +137,8 @@ internal object IncursionCombat {
         val player = level.server.playerList.getPlayer(mob.persistentData.getUUID(InvasionRuntime.TARGET_TAG))
         if (party.withdrawing || escaping(mob)) {
             if (!escaping(mob)) disarm(mob)
+            // A nearby non-campaign patrol can also shout after this member broke contact.
+            if (mob.isAggressive) mob.isAggressive = false
             escape(mob, level, invasion, party, player)
             return true
         }
