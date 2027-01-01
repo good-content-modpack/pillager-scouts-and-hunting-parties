@@ -96,7 +96,10 @@ object PillagerCampaignsGameTests {
                 val origin = BlockPoint("minecraft:overworld", base.x, base.y, base.z + 7)
                 val target = invasion.routeTarget!!
                 stageArenaJourney(invasion, origin)
-                VirtualCampaignRouting.enqueue(helper.level, VirtualCampaignRouting.Request(id, run.id, origin, target, id),
+                // Match the debug director's request identity or polling discards the arena route.
+                val request = VirtualCampaignRouting.Request(id, run.id, origin, target, id,
+                    attempt = invasion.departureAttempt, rules = run.rules)
+                VirtualCampaignRouting.enqueue(helper.level, request,
                     target, VirtualCampaignRouting.Band(8, 8), emptyList(), List(6) { EntityType.PILLAGER })
             }
             if (invasion.warningIssued && !advanced) {
