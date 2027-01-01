@@ -50,6 +50,7 @@ public final class SeedProbe {
     private static final LinkedHashSet<ChunkPos> remote = new LinkedHashSet<>();
     private static volatile boolean loadedRemote;
     private static final boolean EMPTY = Boolean.getBoolean("probe.empty");
+    private static final boolean FRONTIER = Boolean.getBoolean("probe.frontier");
     private static final boolean HANDOFF = Boolean.getBoolean("probe.handoff");
     private static final boolean NATURAL = Boolean.getBoolean("probe.natural");
     private static final boolean RESTART = Boolean.getBoolean("probe.restart");
@@ -123,7 +124,7 @@ public final class SeedProbe {
         }
         if (tick == 60) {
             target = new BlockPoint("minecraft:overworld", player.getBlockX(), player.getBlockY(), player.getBlockZ());
-            if (!EMPTY) explore(level);
+            if (!EMPTY && !FRONTIER) explore(level);
         }
         if (tick < 60) return;
         if (!prepare.isEmpty() || !generating.isEmpty()) {
@@ -150,7 +151,7 @@ public final class SeedProbe {
             if (!monitoring && tick > 6000) { finish(server, false, "fixture_unload_timeout"); return; }
             if (!monitoring && remote.stream().anyMatch(c -> level.getChunkSource().getChunkNow(c.x, c.z) != null)) return;
             // Wait for the explored columns, without synchronously flushing an entire world in one tick.
-            if (!monitoring && !EMPTY) {
+            if (!monitoring && !EMPTY && !FRONTIER) {
                 if (saved == null) {
                     saved = java.util.concurrent.CompletableFuture.completedFuture(true);
                     for (var pos : remote) saved = saved.thenCombine(level.getChunkSource().chunkMap.read(pos),
@@ -224,14 +225,17 @@ public final class SeedProbe {
                 finish(server, pending && invasion.getDepartureAttempt() >= 3, "empty attempts=" + invasion.getDepartureAttempt() + " origin=" + origin + " reason=" + invasion.getLastRouteFailure());
             return;
         }
-        // An unforced party still has to cover 512–768 blocks at the configured travel speed.
+        // An unforced party still waits for a distant march, including on the frontier.
         if (!pass && tick - dispatch < (NATURAL ? 18_000 : 3600)) return;
         var anchor = invasion.getValidatedAnchor();
         double distance = origin == null ? 0 : Math.hypot(origin.getX() - target.getX(), origin.getZ() - target.getZ());
         int band = anchor == null ? 0 : Math.max(Math.abs(anchor.getX() - target.getX()), Math.abs(anchor.getZ() - target.getZ()));
         var path = anchor == null ? List.<BlockPos>of() : VirtualCampaignRouting.INSTANCE.approachTo(invasion.getInvasionId(), new BlockPos(anchor.getX(), anchor.getY(), anchor.getZ()));
-        boolean proved = distance >= 512 && distance <= 768 && band >= 48 && band <= 72 && !loadedRemote
-                && remote.contains(new ChunkPos(origin.getX() >> 4, origin.getZ() >> 4))
+        boolean validOrigin = FRONTIER
+                ? distance >= 128 && distance <= 511 && invasion.getDepartureAttempt() >= InvasionDirector.DISTANT_ATTEMPTS
+                    && prepare.isEmpty() && remote.isEmpty()
+                : distance >= 512 && distance <= 768 && remote.contains(new ChunkPos(origin.getX() >> 4, origin.getZ() >> 4));
+        boolean proved = validOrigin && band >= 48 && band <= 72 && !loadedRemote
                 && !path.isEmpty() && path.get(0).equals(new BlockPos(origin.getX(), origin.getY(), origin.getZ()))
                 && path.get(path.size()-1).equals(new BlockPos(anchor.getX(), anchor.getY(), anchor.getZ()));
         if (NATURAL && pass && track.getEligibleTicks() < invasion.getScheduledArrivalEligibleTick()) {

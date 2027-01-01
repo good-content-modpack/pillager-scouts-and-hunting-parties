@@ -147,6 +147,15 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
         return storedChunk(chunkX, chunkZ).block(pos)
     }
 
+    var readFailure: String? = null
+        private set
+
+    /** Availability only. Never infer walkability or placement from a successful read. */
+    fun availability(x: Int, z: Int): Cell = try {
+        if (level.chunkSource.getChunkNow(x shr 4, z shr 4) == null) storedChunk(x shr 4, z shr 4)
+        Cell.CLEAR
+    } catch (_: AwaitingChunk) { Cell.PENDING } catch (_: MissingTerrain) { Cell.UNKNOWN }
+
     private fun storedChunk(chunkX: Int, chunkZ: Int): SavedChunk {
         if (maximumSavedReads == 0) throw MissingTerrain
         val key = ChunkPos.asLong(chunkX, chunkZ)
@@ -154,7 +163,12 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
             val chunk = ChunkPos(chunkX, chunkZ)
             val registry = level.registryAccess().registryOrThrow(Registries.BIOME)
             val read = level.chunkSource.chunkMap.read(chunk)
-                .thenApplyAsync { tag -> tag.orElse(null)?.let { SavedChunk.decode(chunk, it, registry) } }
+                .thenApplyAsync { tag -> tag.orElse(null)?.let {
+                    // Protochunks are normal at an exploration boundary. A rejected FULL
+                    // chunk is different: it must not be mistaken for unexplored land.
+                    if (ChunkStatus.byName(it.getString("Status")) != ChunkStatus.FULL) null
+                    else SavedChunk.decode(chunk, it, registry) ?: throw InvalidPalette()
+                } }
             outstanding.incrementAndGet()
             read.whenComplete { _, _ -> outstanding.decrementAndGet() }
             savedReads++
@@ -172,10 +186,14 @@ internal class VirtualCampaignTerrain(private val level: ServerLevel, private va
             }
         }
         if (!future.isDone) throw AwaitingChunk
-        val stored = try { future.getNow(null) } catch (_: CompletionException) { null }
+        val stored = try { future.getNow(null) } catch (failure: CompletionException) {
+            readFailure = if (failure.cause is InvalidPalette) "virtual_saved_chunk_invalid" else "virtual_saved_read_failed"
+            null
+        }
         return stored ?: throw MissingTerrain
     }
 
+    private class InvalidPalette : RuntimeException()
     private object AwaitingChunk : RuntimeException(null, null, false, false)
     private object MissingTerrain : RuntimeException(null, null, false, false)
 

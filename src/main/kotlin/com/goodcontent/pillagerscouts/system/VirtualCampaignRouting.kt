@@ -3,6 +3,7 @@ package com.goodcontent.pillagerscouts.system
 import com.goodcontent.pillagerscouts.PillagerCampaignsMod
 import com.goodcontent.pillagerscouts.core.BlockPoint
 import com.goodcontent.pillagerscouts.core.InvasionDirector
+import com.goodcontent.pillagerscouts.core.InvasionRules
 import com.goodcontent.pillagerscouts.core.StrategicRouteObservation
 import com.goodcontent.pillagercampaigns.core.VirtualReachability
 import com.goodcontent.pillagercampaigns.core.VirtualReachability.Bounds
@@ -57,7 +58,7 @@ internal object VirtualCampaignRouting {
 
     data class Request(val playerId: String, val id: String, val origin: BlockPoint, val target: BlockPoint, val pursuedId: String,
                        val candidate: Boolean = false, val alternative: BlockPoint? = null,
-                       val departureBand: IntRange = 512..768)
+                       val attempt: Int = 0, val rules: InvasionRules = InvasionRules())
     data class Band(val min: Int, val max: Int)
     enum class Admission { READY, WAIT, REJECT }
 
@@ -122,7 +123,8 @@ internal object VirtualCampaignRouting {
         check(hasCapacity() && !busy(request))
         proofs.remove(request.id)
         jobs[request.id] = Round(request) { origin ->
-            Job(level, request.copy(origin = origin), goal, band, excluded, packet)
+            val index = if (origin == request.origin) request.attempt else request.attempt + 1
+            Job(level, request.copy(origin = origin, attempt = index), goal, band, excluded, packet)
         }
         PillagerCampaignsMod.LOGGER.debug("VIRTUAL_APPROACH queued id={} origin={} target={} band={}",
             request.id, request.origin, goal, band)
@@ -137,6 +139,7 @@ internal object VirtualCampaignRouting {
         val finished: Job? get() = when {
             primary.done?.proof != null -> primary
             other?.done?.proof != null -> other
+            primary.done != null && other?.done != null && primary.done?.reason == "virtual_origin_unknown" -> other
             primary.done != null && (other == null || other?.done != null) -> primary
             else -> null
         }
@@ -410,9 +413,50 @@ internal object VirtualCampaignRouting {
             return if (cursor.exhausted) Outcome(reason = "virtual_connected_no_spawn_on_witness") else null
         }
 
-        private val columns = if (request.candidate)
-            InvasionDirector.departureColumns(request.origin, goal, request.departureBand).iterator()
-        else sequenceOf(request.origin).iterator()
+        private val departureBand = InvasionDirector.departureBand(request.attempt, request.rules)
+        private val frontier = request.candidate && request.attempt >= InvasionDirector.DISTANT_ATTEMPTS
+        private val sites = if (request.candidate) InvasionDirector.departureSites(level.seed, request.id,
+            request.attempt, request.target, request.origin, request.rules) else emptyList()
+        private var siteIndex = if (frontier) 0 else 1
+        private var columns = when {
+            !request.candidate -> sequenceOf(request.origin)
+            frontier -> emptySequence()
+            else -> InvasionDirector.departureColumns(request.origin, goal, departureBand)
+        }.iterator()
+
+        // Keep the original site's full eight-block scan. For extra bearings, consult only
+        // the center chunk until one is readable. Pending reads resume on a later tick.
+        private fun nextSite(): Boolean {
+            if (request.candidate && !sawTerrain && view.readFailure == null && siteIndex < sites.size) {
+                val site = sites[siteIndex]
+                when (view.availability(site.x, site.z)) {
+                    Cell.PENDING -> return false
+                    Cell.CLEAR -> {
+                        // An arbitrary cutoff inside continuous known terrain is not a frontier.
+                        // All later samples already have an unknown neighbor on the outer side.
+                        if (frontier && siteIndex == 0) {
+                            val inner = sites.getOrNull(1) ?: request.target
+                            val outside = view.availability(site.x + (site.x - inner.x), site.z + (site.z - inner.z))
+                            if (outside == Cell.PENDING) return false
+                            if (outside != Cell.UNKNOWN || view.readFailure != null) {
+                                done = Outcome(reason = view.readFailure ?: "virtual_no_frontier")
+                                return false
+                            }
+                        }
+                        columns = InvasionDirector.departureColumns(site, goal, departureBand).iterator()
+                        if (frontier) {
+                            siteIndex = sites.size // Never slide past a known coast or obstruction.
+                            return true
+                        }
+                    }
+                    else -> Unit
+                }
+                siteIndex++
+                return true
+            }
+            done = Outcome(reason = view.readFailure ?: if (sawTerrain) "virtual_origin_unstandable" else "virtual_origin_unknown")
+            return false
+        }
         private var column: Point? = null
         private var sawTerrain = false
 
@@ -437,8 +481,8 @@ internal object VirtualCampaignRouting {
             repeat(8) {
                 if (System.nanoTime() >= until) return null
                 if (column == null && !columns.hasNext()) {
-                    done = Outcome(reason = if (sawTerrain) "virtual_origin_unstandable" else "virtual_origin_unknown")
-                    return null
+                    if (!nextSite()) return null
+                    return@repeat
                 }
                 val hint = column ?: columns.next().toPoint().also { column = it }
                 val heights = if (request.candidate) level.maxBuildHeight - 1 downTo level.minBuildHeight

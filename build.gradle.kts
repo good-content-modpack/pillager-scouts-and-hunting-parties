@@ -93,6 +93,7 @@ minecraft {
                 property("probe.natural", probeNatural.toString())
                 property("probe.restart", probeRestart.toString())
                 property("probe.empty", providers.gradleProperty("campaignTestEmpty").getOrElse("false"))
+                property("probe.frontier", providers.gradleProperty("campaignTestFrontier").getOrElse("false"))
                 property("probe.handoff", providers.gradleProperty("campaignTestHandoff").getOrElse("false"))
             }
             property("mixin.env.remapRefMap", "true")
@@ -288,10 +289,10 @@ tasks.withType<JavaExec>().configureEach {
                 require(probeKind in setOf("assault", "scout"))
                 require(providers.gradleProperty("acceptMinecraftEula").orNull == "true")
                 require(!probeNatural || probeKind == "scout") { "The first naturally due encounter must be a Hunting Party" }
-                if (probeNatural || probeRestart) {
+                if (probeNatural || probeRestart || providers.gradleProperty("campaignTestFrontier").getOrElse("false").toBooleanStrict()) {
                     require(listOf("campaignTestEmpty", "campaignTestHandoff").none {
                         providers.gradleProperty(it).getOrElse("false").toBoolean()
-                    }) { "Natural delivery and restart require the original defender and an explored route" }
+                    }) { "Natural, restart and frontier probes require the original defender and cannot use the empty control" }
                 }
                 check(!probeDirectory.resolve("world").exists() && !probeDirectory.resolve("checkpoint.txt").exists())
                 probeDirectory.mkdirs()

@@ -219,16 +219,16 @@ object PillagerCampaignsEvents {
             val pursued = InvasionDirector.chooseTarget(invasion, playersById)?.takeIf { it.surfaceEligible }
                 ?: return@mapNotNull null
             val goal = site ?: pursued.position ?: return@mapNotNull null
-            val alternate = if (invasion.departureCandidate != null && invasion.departureAttempt % 8 != 7)
-                InvasionDirector.departureCandidate(server.overworld().seed, invasion.invasionId,
+            val alternate = if (invasion.departureCandidate != null && InvasionDirector.canRace(invasion.departureAttempt))
+                InvasionDirector.planningCenter(server.overworld().seed, invasion.invasionId,
                     invasion.departureAttempt + 1, target, rules).takeUnless { it == origin } else null
             val request = VirtualCampaignRouting.Request(track.playerId, invasion.invasionId, origin, target, pursued.playerId,
                 candidate = invasion.departureCandidate != null, alternative = alternate,
-                departureBand = rules.strategicOriginMinimumBlocks..rules.strategicOriginMaximumBlocks)
+                attempt = invasion.departureAttempt, rules = rules)
             VirtualCampaignRouting.poll(request)?.let { observation ->
                 val cooldown = when {
-                    // Postpone after eight failed columns instead of continuously probing unexplored land.
-                    request.candidate && observation.route.isEmpty() && invasion.departureAttempt % 8 == 7 -> 12L
+                    // Ordinary exhausted searches are rescheduled by the director. Debug runs keep their ID.
+                    request.candidate && observation.route.isEmpty() && invasion.departureAttempt >= InvasionDirector.TOTAL_ATTEMPTS - 1 -> 12L
                     observation.failureReason in setOf("virtual_search_budget", "virtual_witness_budget", "virtual_route_deadline") -> 4L
                     else -> 1L
                 }
@@ -497,7 +497,7 @@ object PillagerCampaignsEvents {
                 val journeyPercent = if (it.strategicJourneyTotalMilliBlocks <= 0L) 0L else
                     (it.strategicTravelMilliBlocks * 100L / it.strategicJourneyTotalMilliBlocks).coerceIn(0L, 100L)
                 append(" warned=${it.warningIssued} arrival_tick=${it.scheduledArrivalEligibleTick} owner=${it.targetPlayerId}")
-                append(" encounter=${it.invasionId} force=${it.force.name.lowercase()} kind=${it.kind.name.lowercase()} phase=${it.phase.name.lowercase()} wave=${it.currentWave + 1}/${it.waves.size} intensity=${it.intensity} members=${it.members.size} virtual_progress=${journeyPercent}% local_approach_ticks=${it.localApproachTicks} route_failure=${it.lastRouteFailure} origin=${it.strategicOrigin} position=${it.strategicPosition} frontier=${it.strategicFrontier.name.lowercase()} route_checked_tick=${it.routeCheckedAtTick}")
+                append(" encounter=${it.invasionId} force=${it.force.name.lowercase()} kind=${it.kind.name.lowercase()} phase=${it.phase.name.lowercase()} wave=${it.currentWave + 1}/${it.waves.size} intensity=${it.intensity} members=${it.members.size} virtual_progress=${journeyPercent}% local_approach_ticks=${it.localApproachTicks} route_failure=${it.lastRouteFailure} departure_attempt=${it.departureAttempt} origin=${it.strategicOrigin} position=${it.strategicPosition} frontier=${it.strategicFrontier.name.lowercase()} route_checked_tick=${it.routeCheckedAtTick}")
             }
         }
         source.sendSuccess({ Component.literal("$message ${eligibility(player, run)}") }, false)

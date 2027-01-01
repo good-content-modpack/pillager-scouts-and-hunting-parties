@@ -225,6 +225,58 @@ class InvasionDirectorTest {
         }
     }
 
+    @Test fun `unknown distant sites unlock only a bounded frontier and preserve the march across reload`() {
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 42), spec, selectDeparture = null)
+        engine.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.ASSAULT))))
+        val first = track(engine).invasion!!
+        val goal = first.routeTarget!!
+        val missing = StrategicRouteObservation("player", first.invasionId, goal, 0, emptyList(),
+            "virtual_origin_unknown", triedAlternative = true)
+        repeat(4) { index ->
+            assertEquals(index * 2, track(engine).invasion!!.departureAttempt)
+            assertTrue(engine.transition(playerFrame(20, routes = listOf(missing))).effects.isEmpty())
+        }
+        val restored = InvasionDirector.restore(engine.snapshot(), spec, selectDeparture = null)
+        val waiting = track(restored).invasion!!
+        assertEquals(8, waiting.departureAttempt)
+        val center = waiting.departureCandidate!!
+        val sites = InvasionDirector.departureSites(42, first.invasionId, 8, goal, center, rules)
+        val radii = sites.map { kotlin.math.hypot(it.x.toDouble(), it.z.toDouble()) }
+        assertEquals(radii.sortedDescending(), radii)
+        assertEquals(128..511, InvasionDirector.departureBand(8, rules))
+        val entry = sites.first { kotlin.math.hypot(it.x.toDouble(), it.z.toDouble()) <= 200 }
+        val proof = missing.copy(route = listOf(goal.copy(x = 4)), provenGoal = goal, provenOrigin = entry,
+            failureReason = null, triedAlternative = false)
+        val result = restored.transition(playerFrame(0, routes = listOf(proof)))
+        assertEquals(1, result.events.count { it.type == "assault_dispatched" })
+        val dispatched = track(restored).invasion!!
+        assertEquals(entry, dispatched.strategicOrigin)
+        assertTrue(dispatched.scheduledArrivalEligibleTick - dispatched.encounterEligibleTick!! >= 512000 / rules.assaultStrategicMilliBlocksPerTick)
+        assertTrue(result.effects.isEmpty())
+        // A disconnected shore must not consume the entire frontier search.
+        val opposite = InvasionDirector.planningCenter(42, first.invasionId, 9, goal, rules)
+        assertEquals(goal.x * 2, opposite.x + center.x)
+        assertEquals(goal.z * 2, opposite.z + center.z)
+        engine.transition(playerFrame(20, routes = listOf(missing.copy(failureReason = "virtual_terrain_unknown"))))
+        val perpendicular = track(engine).invasion!!.departureCandidate!!
+        assertEquals(0, (perpendicular.x - goal.x) * (center.x - goal.x) + (perpendicular.z - goal.z) * (center.z - goal.z))
+        // Exhausting both pairs releases the party rather than looping inward.
+        engine.transition(playerFrame(20, routes = listOf(missing)))
+        assertEquals(EncounterKind.SCOUT, track(engine).invasion!!.kind)
+        assertTrue(track(engine).nextAssaultEligibleTick > track(engine).eligibleTicks)
+    }
+
+    @Test fun `a rejected saved chunk cannot authorize a frontier departure`() {
+        val engine = InvasionDirector.restore(DirectorSnapshot(worldSeed = 42), spec, selectDeparture = null)
+        engine.transition(playerFrame(0).copy(commands = listOf(DirectorCommand.Force("player", EncounterKind.SCOUT))))
+        val scout = track(engine).invasion!!
+        val failure = StrategicRouteObservation("player", scout.invasionId, scout.routeTarget!!, 0, emptyList(),
+            "virtual_saved_chunk_invalid", triedAlternative = true)
+        repeat(4) { engine.transition(playerFrame(20, routes = listOf(failure))) }
+        assertEquals(EncounterKind.ASSAULT, track(engine).invasion!!.kind)
+        assertTrue(track(engine).nextScoutEligibleTick > track(engine).eligibleTicks)
+    }
+
     @Test fun `site scan is nearest first and clipped at both departure boundaries`() {
         val goal = BlockPoint("minecraft:overworld", 0, 64, 0)
         for (x in listOf(512, 600, 768)) {

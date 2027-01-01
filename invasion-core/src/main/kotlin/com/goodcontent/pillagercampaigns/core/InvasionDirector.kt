@@ -451,8 +451,15 @@ class InvasionDirector private constructor(
             if (candidate != null) {
                 val origin = observation.provenOrigin
                 val goal = observation.provenGoal
-                val alternate = if (observation.triedAlternative) departureCandidate(state.worldSeed, invasion.invasionId,
-                    invasion.departureAttempt + 1, observation.target, spec.rules) else null
+                val attempt = invasion.departureAttempt
+                val frontier = attempt >= DISTANT_ATTEMPTS
+                val band = departureBand(attempt, spec.rules)
+                fun matches(point: BlockPoint, index: Int, center: BlockPoint) =
+                    departureSites(state.worldSeed, invasion.invasionId, index, observation.target, center, spec.rules)
+                        .any { withinDepartureSite(it, point) }
+                fun proposed(point: BlockPoint) = matches(point, attempt, candidate) ||
+                    (observation.triedAlternative && canRace(attempt) && matches(point, attempt + 1,
+                        planningCenter(state.worldSeed, invasion.invasionId, attempt + 1, observation.target, spec.rules)))
                 val live = chooseTarget(invasion, frame.players.associateBy(PlayerObservation::playerId))
                 val site = observation.route.lastOrNull()
                 // Reserve one ambush per local party area, including an already waiting party.
@@ -466,15 +473,19 @@ class InvasionDirector private constructor(
                             distance(destination, goal) <= spec.rules.groupRadiusBlocks)
                     }
                 if (occupied || observation.route.isEmpty() || origin == null || goal == null ||
-                    (!withinDepartureSite(candidate, origin) && (alternate == null || !withinDepartureSite(alternate, origin))) ||
-                    !inBand(origin, goal) ||
+                    !proposed(origin) || !inBand(origin, goal, band) ||
                     live?.position == null || live.playerId != invasion.routePursuedPlayerId ||
-                    !live.surfaceEligible || !inBand(origin, live.position) ||
+                    !live.surfaceEligible || !inBand(origin, live.position, band) ||
                     moved(goal, live.position) || abs(goal.y - live.position.y) > 8) {
                     invasion.lastRouteFailure = if (occupied) "deployment_reserved" else observation.failureReason ?: "stale_departure"
                     invasion.routeCheckedAtTick = observation.checkedAtTick
                     invasion.departureAttempt += if (observation.triedAlternative) 2 else 1
-                    if ((occupied || invasion.departureAttempt >= 8) && debugId == null) {
+                    // Only a missing distant site opens the frontier search. A bad proof,
+                    // obstacle, timeout or unreadable save is not evidence of a terrain edge.
+                    val exhausted = if (frontier) invasion.departureAttempt >= TOTAL_ATTEMPTS else
+                        invasion.departureAttempt >= DISTANT_ATTEMPTS && (observation.route.isNotEmpty() ||
+                            observation.failureReason != "virtual_origin_unknown" || departureBand(DISTANT_ATTEMPTS, spec.rules).isEmpty())
+                    if ((occupied || exhausted) && debugId == null) {
                         // No dispatch or battle outcome. Free the party so an unexplored region
                         // cannot permanently reserve participants or starve the other encounter kind.
                         for (id in invasion.participantPlayerIds) {
@@ -495,7 +506,9 @@ class InvasionDirector private constructor(
                 if (invasion.kind == EncounterKind.ASSAULT && debugId == null) invasion.deployment = observation.route.last()
                 val speed = if (invasion.kind == EncounterKind.SCOUT) spec.rules.scoutStrategicMilliBlocksPerTick
                     else spec.rules.assaultStrategicMilliBlocksPerTick
-                val delay = ceil(1000 * distance(origin, goal) / speed).toLong()
+                // The visible journey starts at the frontier, but the clock still budgets a distant march.
+                val march = if (frontier) distance(candidate, observation.target) else distance(origin, goal)
+                val delay = ceil(1000 * march / speed).toLong()
                 val now = invasion.eligibleClock(owner.eligibleTicks) + frame.elapsedTicks
                 invasion.scheduledArrivalEligibleTick = if (invasion.adminExpedited) now
                     else maxOf(invasion.scheduledArrivalEligibleTick, now + delay)
@@ -699,11 +712,11 @@ class InvasionDirector private constructor(
 
     private fun distance(a: BlockPoint, b: BlockPoint) = hypot(a.x.toDouble() - b.x, a.z.toDouble() - b.z)
 
-    private fun inBand(a: BlockPoint, b: BlockPoint) = a.dimension == b.dimension &&
-        distance(a, b) in spec.rules.strategicOriginMinimumBlocks.toDouble()..spec.rules.strategicOriginMaximumBlocks.toDouble()
+    private fun inBand(a: BlockPoint, b: BlockPoint, band: IntRange) = a.dimension == b.dimension &&
+        distance(a, b) in band.first.toDouble()..band.last.toDouble()
 
     private fun propose(invasion: InvasionState, target: BlockPoint) {
-        invasion.departureCandidate = departureCandidate(state.worldSeed, invasion.invasionId, invasion.departureAttempt, target, spec.rules)
+        invasion.departureCandidate = planningCenter(state.worldSeed, invasion.invasionId, invasion.departureAttempt, target, spec.rules)
     }
 
     private fun initializeVirtualJourney(invasion: InvasionState, track: PlayerPressureTrack, reconsiderUnknown: Boolean = false) {
@@ -808,6 +821,51 @@ class InvasionDirector private constructor(
             return InvasionDirector(restored, copy(spec), selectDeparture)
         }
         private fun copy(spec: InvasionRuntimeSpec): InvasionRuntimeSpec = JSON.decodeFromString(JSON.encodeToString(spec))
+        const val DISTANT_ATTEMPTS = 8
+        const val TOTAL_ATTEMPTS = DISTANT_ATTEMPTS + 4
+
+        /** Search opposite sides together, then the perpendicular pair. Independent random
+         * bearings can spend the whole frontier allowance on a single disconnected shore. */
+        fun planningCenter(seed: Long, id: String, attempt: Int, target: BlockPoint, rules: InvasionRules): BlockPoint {
+            if (attempt < DISTANT_ATTEMPTS) return departureCandidate(seed, id, attempt, target, rules)
+            val turn = (attempt - DISTANT_ATTEMPTS) % 4
+            val first = departureCandidate(seed, id, attempt - turn, target, rules)
+            val dx = first.x - target.x
+            val dz = first.z - target.z
+            return when (turn) {
+                0 -> first
+                1 -> target.copy(x = target.x - dx, z = target.z - dz)
+                2 -> target.copy(x = target.x - dz, z = target.z + dx)
+                else -> target.copy(x = target.x + dz, z = target.z - dx)
+            }
+        }
+
+        fun canRace(attempt: Int) = attempt + 1 < if (attempt < DISTANT_ATTEMPTS) DISTANT_ATTEMPTS else TOTAL_ATTEMPTS
+
+        fun departureBand(attempt: Int, rules: InvasionRules) = if (attempt < DISTANT_ATTEMPTS)
+            rules.strategicOriginMinimumBlocks..rules.strategicOriginMaximumBlocks
+        else maxOf(128, rules.approachMaximumBlocks + 1) until rules.strategicOriginMinimumBlocks
+
+        /** The planner and proof consumer must agree on the same bounded set, including after a reload. */
+        fun departureSites(seed: Long, id: String, attempt: Int, target: BlockPoint, center: BlockPoint,
+                           rules: InvasionRules): List<BlockPoint> {
+            if (attempt < DISTANT_ATTEMPTS) return listOf(center) + (1..3).map {
+                departureCandidate(seed, id, attempt + it * DISTANT_ATTEMPTS, target, rules)
+            }
+            val band = departureBand(attempt, rules)
+            if (band.isEmpty()) return emptyList()
+            val dx = center.x.toDouble() - target.x
+            val dz = center.z.toDouble() - target.z
+            val length = hypot(dx, dz)
+            if (length == 0.0) return emptyList()
+            // Probe inward along this bearing, one chunk at a time. The first known
+            // center gets a local scan, never a free pass through obstacles further in.
+            return ((band.last downTo band.first step 16).toList() + band.first).distinct().map { radius ->
+                target.copy(x = target.x + (radius * dx / length).roundToInt(),
+                    z = target.z + (radius * dz / length).roundToInt())
+            }
+        }
+
         const val SITE_RADIUS = 8
         private val siteOffsets = (-SITE_RADIUS..SITE_RADIUS).flatMap { x ->
             (-SITE_RADIUS..SITE_RADIUS).map { z -> x to z }
