@@ -51,6 +51,8 @@ For the first Hunting Party, use `-PcampaignTestKind=scout -PcampaignTestNatural
 
 Add `-PcampaignTestRestart=true` to a positive scout or assault probe to reopen **only the new fixture world**, in a second server JVM after a successful delivery and shutdown. Keep `result.txt`, `checkpoint.txt` and `restart-result.txt`. The second boot requires the same region, encounter, deployment, roster, planned crossbows, member UUIDs, native entity types and held item types, and renewed targeting of the returning player. It does not compare mutable weapon NBT. Empty-terrain and visitor-handoff cases run separately. The presence of these options is not a passing result.
 
+On plains seed `2569382987901445493`, an **unforced** Hunting Party dispatched at tick 36,020 after genuine Survival presence. At tick 43,340 all four Enderlings had arrived and targeted the player (first departure, 560 blocks, 72-block insertion band, 708 approach marks, no observed remote reload). All four matched the saved checkpoint and targeted the returning player by tick 4 of the second JVM. This used a pre-explored route and one embedded connection. It demonstrates one complete schedule, not a delivery rate or a multiplayer result.
+
 On seed `424242` the former two-block placement check repeatedly stranded the Enderling assault under a dark-forest canopy. With recruit-sized placement, an expedited dispatch delivered 13/13 members from 585 blocks away, with 703 route marks and no observed remote reload. The second JVM recovered the same plans and all 13 members targeting the returning defender. This is one delivery and restart, not evidence for natural frequency or other seeds.
 
 ### Background planning
